@@ -23,7 +23,7 @@ html, body {
   max-height: 90px;
   margin: 0; 
   color: #a6a69c; 
-  font: 11px/1.35 ui-monospace, monospace; 
+  font: 9px/1.35 ui-monospace, monospace; 
   white-space: pre-wrap; 
   overflow: auto;
   scrollbar-width: none;
@@ -81,7 +81,9 @@ html, body {
 <script>
 const term = new Terminal({
   fontFamily: 'monospace',
-  fontSize: 11,
+  fontSize: 10,
+  fontWeight: 'normal',
+  fontWeightBold: 'normal',
   overviewRuler: { width: 0 },
   theme: {
     background: '#272822', foreground: '#f8f8f2', cursor: '#f8f8f2',

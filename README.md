@@ -44,9 +44,9 @@ node serve.js --cert cert.pem --key key.pem   # the pages over https
 or with npm scripts
 
 ```sh
-npm run gen-cert
-npm run start-relay
-npm run start-web
+npm run gen-cert -- relay.example.com
+npm run start-relay -- --cert cert.pem --key key.pem
+npm run start-web -- --cert cert.pem --key key.pem
 ```
 
 Pages need a secure context (https, or http on localhost). Point them at your relay by changing `DEFAULT_RELAY` in
