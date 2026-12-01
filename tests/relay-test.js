@@ -1,21 +1,17 @@
 // Tests for relay.js: starts it on a free local port and drives it with Node's built-in WebSocket client.
 //
-//   node relay-test.js            plain ws://
-//   node relay-test.js --tls      wss:// with ./cert.pem + ./key.pem (self-signed: run with
-//                                 NODE_TLS_REJECT_UNAUTHORIZED=0)
+//   node tests/relay-test.js
 //
-// Needs Node 22+ (global WebSocket). Exits non-zero on the first failure.
+// Needs Node 22+ (global WebSocket). Exits non-zero on the first failure. The relay over TLS: gen-cert-test.js.
 import { spawn } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
 
-const TLS = process.argv.includes('--tls')
-const dir = fileURLToPath(new URL('.', import.meta.url))
+const dir = fileURLToPath(new URL('..', import.meta.url)) // the repository root
 const port = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
-const url = `${TLS ? 'wss' : 'ws'}://127.0.0.1:${port}/`
+const url = `ws://127.0.0.1:${port}/`
 const args = [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port)]
-if (TLS) args.push('--cert', `${dir}cert.pem`, '--key', `${dir}key.pem`)
 const relay = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'inherit'] })
 let relayLog = ''
 relay.stdout.on('data', d => { relayLog += d })
@@ -122,7 +118,7 @@ try {
   while (await a2.next(200).then(() => true, () => false)) delivered++
   check(limited > 0 && delivered >= 190 && delivered + limited === 260, `rate limit: ${delivered} delivered, ${limited} refused`)
 
-  console.log(`all ${passed} passed (${TLS ? 'wss' : 'ws'})`)
+  console.log(`all ${passed} passed`)
   stop(0)
 } catch (e) {
   console.error(`FAIL: ${e.stack}\n--- relay log ---\n${relayLog}`)

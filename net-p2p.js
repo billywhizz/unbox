@@ -15,11 +15,17 @@
 // machine, or the user accepts (A then gets this machine);
 // knocking on B puts B on A's allow-list for A's machine. Packets from a peer must come from its derived address.
 //
-//   const net = await connect({ relay, module, me, n, onFrame, log, ask, iceServers })
+//   const net = await connect({ relay, module, me, n, onFrame, log, ask, iceServers, exit, policy })
 //   net.ip, net.gw, net.addr, net.send(frame), net.knock(addr), net.stats, net.peers, net.close()
 //   ask({ addr, id, n, ip }) -> Promise<'allow' | 'block' | 'ignore'>   (the page's prompt)
+//   exit: an exit's address (exit.js): knocked on at start; every destination that isn't a connected peer goes to it,
+//         and what it sends back may come from any address.
+//   relayExit: use the exit the relay announces (relay.js --exit), if no exit was given.
+//   policy: { allows(id, n), allow(id, n), block(id), isBlocked(id) }, the allow-list (default: identity.js's, in
+//         IndexedDB; exit.js passes its own).
 import { sanstun } from './sanstun.js'
 import { GATEWAY, parseAddr, addressOf, verify, signText, allows, allow, block, isBlocked } from './identity.js'
+const browserPolicy = { allows, allow, block, isBlocked }
 
 const GW_MAC = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
 const QUEUE_MAX = 64
@@ -29,7 +35,7 @@ const hex = b => Array.from(b, v => v.toString(16).padStart(2, '0')).join('')
 const unhex = s => Uint8Array.from(s.match(/../g), h => parseInt(h, 16))
 const ipnum = s => s.split('.').reduce((a, v) => (a << 8) | Number(v), 0) >>> 0
 
-export async function connect ({ relay, module, me, n, onFrame, log = () => {}, ask, iceServers = [] }) {
+export async function connect ({ relay, module, me, n, onFrame, log = () => {}, ask, iceServers = [], exit = null, relayExit = false, policy = browserPolicy }) {
   const s = sanstun(module, log)
   const { x, b, u8, now, u32, out } = s
   const myWg = hex(s.pub)
@@ -79,10 +85,12 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
           ws.send(JSON.stringify({ type: 'hello', id: me.id, machine: n, sig }))
         } else if (m.type === 'welcome') {
           ready = true
-          log(`relay ${relay}: connected`)
+          log(`relay ${relay}: connected${m.exit ? `, it has an exit (${short(m.exit)})` : ''}`)
           resolve()
+          useRelayExit(m.exit, false) // knocked on by the loop below
           for (const a of wanted) if (!peers.has(a)) knock(a)
-        } else if (m.type === 'message') onMessage(m.from, m.data)
+        } else if (m.type === 'exit') useRelayExit(m.exit, true)
+        else if (m.type === 'message') onMessage(m.from, m.data)
         else if (m.type === 'error' && m.error === 'offline') {
           if (wanted.has(m.to) && !peers.has(m.to)) { log(`${short(m.to)} is offline; trying again in ${RETRY / 1000} s`); retry(m.to) }
         } else if (m.type === 'error') log(`relay: ${m.error}`)
@@ -91,6 +99,13 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   }
   // a failed or lost connection is retried by onclose (the rejection itself needs no handling)
   const reconnect = () => { if (!closed) openRelay().catch(() => {}) }
+  // the relay's exit, if we take it: once, and never in place of one we were given
+  function useRelayExit (a, now) {
+    if (!relayExit || exit || !parseAddr(a) || a === addr) return
+    exit = a
+    log(`exit: the relay's, ${short(exit)} (every non-peer destination)`)
+    if (now) knock(exit); else wanted.add(exit)
+  }
   const retryTimers = new Map()
   function retry (a) {
     if (retryTimers.has(a)) return
@@ -103,7 +118,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     if (!t) { log(`not a machine address: ${to}`); return }
     if (to === addr) { log('that is this machine'); return }
     wanted.add(to)
-    await allow(t.id, n) // they may connect back to this machine
+    await policy.allow(t.id, n) // they may connect back to this machine
     if (!ready) { log(`will knock on ${short(to)} once the relay is up`); return } // the welcome sends every wanted knock
     const ts = Date.now()
     send(to, { t: 'knock', to, wg: myWg, ts, sig: await signText(me, `unbox-knock-1\n${addr}\n${to}\n${myWg}\n${ts}`) })
@@ -115,15 +130,15 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     if (d.t === 'knock') {
       if (d.to !== addr || !/^[0-9a-f]{64}$/.test(d.wg) || !(Math.abs(Date.now() - d.ts) < KNOCK_MAX_AGE)) return
       if (!await verify(f.id, `unbox-knock-1\n${from}\n${addr}\n${d.wg}\n${d.ts}`, d.sig)) { log(`bad knock signature from ${short(from)}`); return }
-      if (await isBlocked(f.id) || asking.has(from)) return
+      if (await policy.isBlocked(f.id) || asking.has(from)) return
       stats.knocks++
-      if (f.id !== me.id && !await allows(f.id, n)) { // our own identity's machines are always allowed
+      if (f.id !== me.id && !await policy.allows(f.id, n)) { // our own identity's machines are always allowed
         asking.add(from)
         let answer = 'ignore'
         try { answer = await ask({ addr: from, id: f.id, n: f.n, ip: await addressOf(f.id, f.n) }) } finally { asking.delete(from) }
-        if (answer === 'block') { await block(f.id); log(`blocked ${short(from)}`); return }
+        if (answer === 'block') { await policy.block(f.id); log(`blocked ${short(from)}`); return }
         if (answer !== 'allow') return
-        await allow(f.id, n)
+        await policy.allow(f.id, n)
       }
       const ts = Date.now()
       send(from, { t: 'accept', to: from, wg: myWg, ts, sig: await signText(me, `unbox-accept-1\n${addr}\n${from}\n${myWg}\n${ts}`) })
@@ -136,10 +151,15 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   }
 
   // ---- per peer: tunnel + WebRTC ----
+  const adding = new Map() // addr -> wg key of an addPeer still in progress
   async function addPeer (a, { id, n: pn }, wg) {
-    const old = peers.get(a)
-    if (old?.wg === wg) return // both sides knocked: already set up
+    // both sides knocked, or a knock came twice: set up once per session (calls can overlap across the await below)
+    if (peers.get(a)?.wg === wg || adding.get(a) === wg) return
+    adding.set(a, wg)
     const pip = await addressOf(id, pn)
+    if (adding.get(a) !== wg) return // a newer session for this peer started meanwhile
+    adding.delete(a)
+    const old = peers.get(a)
     const other = byIp.get(ipnum(pip))
     if (other && other.addr !== a) { log(`${short(a)}: address ${pip} collides with ${short(other.addr)}; refused`); return }
     if (old) removePeer(old, 'new session')
@@ -244,7 +264,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   function deliver (p, pkt) {
     if ((pkt[0] >> 4) !== 4) { stats.dropped++; return }
     const src = ((pkt[12] << 24) | (pkt[13] << 16) | (pkt[14] << 8) | pkt[15]) >>> 0
-    if (src !== ipnum(p.ip)) { stats.dropped++; return } // a peer only sends from its own address
+    if (src !== ipnum(p.ip) && p.addr !== exit) { stats.dropped++; return } // a peer only sends from its own address (an exit: any)
     const len = Math.min((pkt[2] << 8) | pkt[3], pkt.length) // sanstun pads the plaintext
     const f = new Uint8Array(14 + len)
     f.set(guestMac, 0); f.set(GW_MAC, 6); f[12] = 0x08; f[13] = 0x00
@@ -258,6 +278,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   // waiting for it; knocks made before it is up (?peer=) are sent when it welcomes us.
   reconnect()
   log(`machine ${short(addr)}: guest ${ip}/8, gateway ${GATEWAY}`)
+  if (exit) { log(`exit: ${short(exit)} (every non-peer destination)`); knock(exit) }
 
   return {
     ip, gw: GATEWAY, addr, stats, peers,
@@ -267,8 +288,9 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
       const type = (frame[12] << 8) | frame[13]
       if (type === 0x0800 && frame.length >= 34) {
         const len = Math.min((frame[16] << 8) | frame[17], frame.length - 14)
-        const p = byIp.get(((frame[30] << 24) | (frame[31] << 16) | (frame[32] << 8) | frame[33]) >>> 0)
-        if (!p || !p.open) { stats.noroute++; return }
+        let p = byIp.get(((frame[30] << 24) | (frame[31] << 16) | (frame[32] << 8) | frame[33]) >>> 0)
+        if (!p?.open && exit) p = peers.get(exit) // not a connected peer: the exit, if there is one
+        if (!p?.open) { stats.noroute++; return }
         encrypt(p, frame.subarray(14, 14 + len))
       } else if (type === 0x0806 && frame.length >= 42 && frame[20] === 0 && frame[21] === 1) { // ARP request
         const tpa = frame.subarray(38, 42)

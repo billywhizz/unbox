@@ -191,7 +191,30 @@ async function relaySection () {
     h('p', {}, input,
       h('button', { onclick: run(async () => { await setSetting('relay', input.value.trim() || null); await render() }) }, 'save'),
       h('span.dim', {}, params.get('relay') ? ` this link uses ${params.get('relay')}` : ` in use: ${saved || DEFAULT_RELAY}`)),
-    h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js')]
+    h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js'),
+    ...await exitSection()]
+}
+
+async function exitSection () {
+  const saved = await setting('exit')
+  const relayExit = (await setting('relayExit')) !== false
+  const input = h('input', { value: saved ?? '', placeholder: 'an exit\'s address (<id>.0), or empty', size: 52 })
+  const box = h('input', { type: 'checkbox', checked: relayExit, onchange: run(async e => { await setSetting('relayExit', e.target.checked); await render() }) })
+  return [h('h2', {}, 'exit'),
+    h('p', {}, h('label', {}, box, ' use the relay\'s exit when it has one'),
+      h('span.dim', {}, ' (relay.js --exit: its operator sees that traffic; only for a relay you trust)')),
+    h('p', {}, input,
+      h('button', {
+        onclick: run(async () => {
+          const v = input.value.trim()
+          if (v && !parseAddr(v)) throw new Error(`not a machine address: ${v}`)
+          await setSetting('exit', v || null)
+          await render()
+        })
+      }, 'save'),
+      h('span.dim', {}, saved ? ` in use: ${short(saved)} (instead of the relay's)` : ' or a particular exit (node exit.js) by its address')),
+    h('p.dim', {}, 'An exit carries everything that isn\'t another machine: the network it runs on, and the internet if ' +
+      'that network has it. Without one, machines only reach each other. Machines read this when they start.')]
 }
 
 // ---- page ----

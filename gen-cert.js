@@ -1,6 +1,6 @@
 // gen-cert.js: a self-signed TLS certificate and key for relay.js and serve.js. Zero dependencies: plain `node`.
 //
-//   node gen-cert.js [--days 365] [--out DIR] [--force] NAME [NAME...]
+//   node gen-cert.js [--days 365] [--out DIR (made if missing)] [--force] NAME [NAME...]
 //   node gen-cert.js relay.example.com            -> cert.pem, key.pem in the current directory
 //   node gen-cert.js localhost 127.0.0.1          (a NAME that is an IPv4 address goes in as an IP address)
 //
@@ -13,7 +13,7 @@
 // security > Security > Manage certificates > Authorities > Import). Only your browser: for a public relay use a
 // certificate from a real CA (e.g. Let's Encrypt).
 import { generateKeyPairSync, sign, randomBytes, X509Certificate } from 'node:crypto'
-import { existsSync, writeFileSync, chmodSync } from 'node:fs'
+import { existsSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
 
@@ -97,6 +97,7 @@ const pem = `-----BEGIN CERTIFICATE-----\n${der.toString('base64').match(/.{1,64
 const x = new X509Certificate(pem)
 if (!x.verify(publicKey) || !x.checkPrivateKey(privateKey)) { console.error('gen-cert.js: the certificate does not verify (a bug)'); process.exit(1) }
 
+mkdirSync(out, { recursive: true })
 writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
 chmodSync(keyPath, 0o600)
 writeFileSync(certPath, pem)

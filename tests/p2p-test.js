@@ -1,6 +1,6 @@
 // End-to-end test of net-p2p.js + identity.js + relay.js without a browser:
 //
-//   node p2p-test.js
+//   node tests/p2p-test.js
 //
 // Starts relay.js on a free local port and runs three "pages" (A, B, C) as worker threads, each with its own
 // identity. Real: the relay, Ed25519 identities and signatures, the knocks, sanstun (WireGuard), ARP and routing.
@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { fileURLToPath } from 'node:url'
 
-const dir = fileURLToPath(new URL('.', import.meta.url))
+const dir = fileURLToPath(new URL('..', import.meta.url)) // the repository root
 
 // ---- fakes ----
 
@@ -191,8 +191,8 @@ if (isMainThread) {
   globalThis.indexedDB = fakeIndexedDB()
   globalThis.RTCPeerConnection = FakePeerConnection
 
-  const { createIdentity, restoreIdentity, identity } = await import('./identity.js')
-  const { connect } = await import('./net-p2p.js')
+  const { createIdentity, restoreIdentity, identity } = await import('../identity.js')
+  const { connect } = await import('../net-p2p.js')
   const module = await WebAssembly.compile(readFileSync(`${dir}sanstun.wasm`))
   // backup round trip: a new identity with a backup, then restored from it (wrong passphrase refused)
   const first = await createIdentity('correct horse battery')

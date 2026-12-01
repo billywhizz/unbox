@@ -33,7 +33,7 @@ allow / block / ignore prompt. Then, in the guests: `ip addr`, `ping <the other 
 
 ## Run your own
 
-Only Node.js (22 or later) is needed: no dependencies, no build step.
+Only Node.js (22 or later) is needed: no dependencies, no build step (the optional exit below needs more).
 
 ```sh
 node gen-cert.js relay.example.com                 # a self-signed cert.pem + key.pem (trust cert.pem in your browser)
@@ -53,8 +53,40 @@ Pages need a secure context (https, or http on localhost). Point them at your re
 `identity.js`, in the landing page's relay field, or with `?relay=wss://host:port` on a link. The repository root
 is the site, so GitHub Pages can serve it as it is.
 
-Tests: `node relay-test.js` (the relay protocol) and `node p2p-test.js` (identities, knocks, WireGuard and routing
-between three pages, with IndexedDB and WebRTC faked).
+### An exit (optional, proof of concept)
+
+An exit lets machines reach the network it runs on, and the internet if that network has it. Meant for a relay on a
+private or protected network that you trust: its operator sees that traffic. Needs Linux, root, Node 26.1+ (for
+`node:ffi`, which opens a TUN device), the one optional npm dependency node-datachannel (WebRTC for Node), and `ip`
+and `nft` for routing and NAT.
+
+```sh
+npm install                                                     # node-datachannel, once
+node relay.js --cert cert.pem --key key.pem --exit --exit-allow <identity>[,<identity>...]   # or --exit-allow-any
+```
+
+The relay runs the exit and announces it, and machines using that relay use it (the landing page can turn that off).
+The exit is an ordinary peer with its own identity: machines connect to it over WebRTC with WireGuard inside, like
+to each other. It can also run on its own, on any relay, for machines that name it (the landing page's exit field or
+`?exit=<address>`):
+
+```sh
+node exit.js --relay wss://relay.example.com:4000 --allow <identity>   # prints its address
+```
+
+Stopping it removes what it set up: a TUN device, a 10.0.0.0/8 route, an nftables table `ip unbox` with a masquerade
+rule.
+
+Tests (`tests/`, plain node; `npm test` runs the first four):
+
+- `relay-test.js`: the relay protocol (challenge, delivery, offline, limits, every refusal).
+- `gen-cert-test.js`: the certificate's fields and file handling; relay.js and serve.js over TLS with it.
+- `serve-test.js`: what serve.js serves and refuses (keys, dot-paths), gzip, ETags, cache headers.
+- `p2p-test.js`: identities and backups, knocks, WireGuard and routing between pages (worker threads, IndexedDB and
+  WebRTC faked), a relay that starts late.
+- `exit-test.js` (`npm run test:exit`): a guest pings 8.8.8.8 through a real exit, the relay's (`--exit`) and a standalone
+  one; needs root, Node 26.1+,
+  node-datachannel, `ip` and `nft`, and skips without them.
 
 ## Files
 
@@ -68,6 +100,7 @@ between three pages, with IndexedDB and WebRTC faked).
 | `kernel.wasm`, `initrd.cpio` | the kernel and the initramfs (joos init + busybox) |
 | `relay.js` | the relay |
 | `serve.js` | a static file server for development (gzip, ETags, optional TLS) |
+| `exit.js` | an exit: a mesh peer that routes machines onto its network (TUN + NAT; `relay.js --exit` or on its own; optional) |
 | `gen-cert.js` | a self-signed TLS certificate and key (X.509 v3, ECDSA P-256, subjectAltName) |
 | `xterm.js`, `xterm.css`, `addon-fit.js` | the terminal |
 

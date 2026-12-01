@@ -8,7 +8,7 @@
 // The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes), attach ({ input (string),
 // resize (cols, rows) }) } before loading this module); the window size becomes the kernel's console size
 // (wasm_driver_console_size: rows << 16 | cols; the foreground process gets SIGWINCH).
-import { identity, machine as machineRecord, relayUrl, diskDb, MACHINES, short } from './identity.js'
+import { identity, machine as machineRecord, relayUrl, setting, parseAddr, diskDb, MACHINES, short } from './identity.js'
 
 const ext = globalThis.unkernelConsole
 const statusEl = document.getElementById('status')
@@ -84,8 +84,13 @@ function deliver (f) {
 const RELAY = await relayUrl(params)
 const netReady = (async () => {
   const [{ connect }, module] = await Promise.all([import('./net-p2p.js'), WebAssembly.compileStreaming(fetch('sanstun.wasm'))])
+  // an exit (exit.js) for everything that isn't another machine: ?exit=<address>, else the landing page's address,
+  // else the one the relay announces (relay.js --exit) unless the landing page turned that off
+  const exit = params.get('exit') || await setting('exit')
+  if (exit && !parseAddr(exit)) mark(`exit: not a machine address: ${exit}`)
   const c = await connect({ relay: RELAY, module, me, n: N, onFrame: deliver, log: mark, ask: askUser,
-    iceServers: params.getAll('stun').map(urls => ({ urls })) })
+    iceServers: params.getAll('stun').map(urls => ({ urls })), exit: parseAddr(exit) ? exit : null,
+    relayExit: (await setting('relayExit')) !== false })
   const share = new URL('./', location.href)
   share.searchParams.set('peer', c.addr)
   if (params.get('relay')) share.searchParams.set('relay', params.get('relay'))

@@ -1,6 +1,12 @@
 // unbox relay: a dumb, open signaling relay. Zero dependencies: plain `node`.
 //
 //   node relay.js [--host 0.0.0.0] [--port 4000] [--cert cert.pem --key key.pem]
+//                 [--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key exit-key.pem] [--exit-tun unbox0]]
+//
+// --exit also runs an exit (exit.js: Linux, root, Node 26.1+, `npm install` once) and announces it in every welcome,
+// so machines using this relay can reach the network it runs on (and the internet, if that network has it). Only
+// for a relay on a private or protected network; the allow list decides who gets through. Without --exit: plain
+// node, no npm.
 //
 // With --cert/--key it serves https + wss://, without them http + ws:// (local testing). GET / answers a one-line
 // status (a health check); every other use is a WebSocket upgrade.
@@ -17,7 +23,8 @@
 //            id: the raw Ed25519 public key, base64url (43 chars; the JWK "x"); M: 0..15;
 //            sig: Ed25519 over the UTF-8 text "unbox-relay-1\n<host>\n<nonce>", <host> being the relay URL's host
 //            (host[:port], as the Host header carries it), so a signature for one relay is no use at another.
-//   relay -> {"type":"welcome","addr":"<identity>.<M>"}
+//   relay -> {"type":"welcome","addr":"<identity>.<M>"[,"exit":"<the exit's address>" with --exit]}
+//            (tabs already connected when the exit comes up get {"type":"exit","exit":"<address>"})
 //            An address already connected is taken over: the old connection is closed (1000, "replaced").
 //   tab   -> {"type":"send","to":"<addr>","data":<any JSON>[,"ref":<any>]}
 //   relay -> to <addr>: {"type":"message","from":"<sender addr>","data":...}
@@ -41,13 +48,17 @@ const HELLO_TIMEOUT = 10000, PING_EVERY = 30000, DEAD_AFTER = 75000 // ms
 const MACHINES = 16
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
-const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE]'
-const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null }
+const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] ' +
+  '[--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key FILE] [--exit-tun NAME]]'
+const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, exit: false, 'exit-allow': '', 'exit-allow-any': false,
+  'exit-key': 'exit-key.pem', 'exit-tun': 'unbox0' }
+const flags = new Set(['exit', 'exit-allow-any'])
 const argv = process.argv.slice(2)
-for (let i = 0; i < argv.length; i += 2) {
+for (let i = 0; i < argv.length; i++) {
   const k = argv[i].startsWith('--') ? argv[i].slice(2) : null
-  if (!k || !(k in opts) || i + 1 >= argv.length) { console.error(usage); process.exit(1) }
-  opts[k] = argv[i + 1]
+  if (k && flags.has(k)) opts[k] = true
+  else if (k && k in opts && i + 1 < argv.length) opts[k] = argv[++i]
+  else { console.error(usage); process.exit(1) }
 }
 const port = Number(opts.port)
 if (!Number.isInteger(port) || port < 0 || port > 65535 || !opts.cert !== !opts.key) { console.error(usage); process.exit(1) }
@@ -208,7 +219,7 @@ function hello (c, m) {
   if (old) close(old, 1000, 'replaced')
   c.addr = addr
   peers.set(addr, c)
-  sendJSON(c, { type: 'welcome', addr })
+  sendJSON(c, exitAddr ? { type: 'welcome', addr, exit: exitAddr } : { type: 'welcome', addr })
   log(`${short(addr)} joined; ${peers.size} connected`)
 }
 
@@ -238,4 +249,23 @@ server.on('clientError', (_, socket) => socket.destroy())
 server.listen(port, opts.host, () => {
   const { address, port } = server.address()
   log(`unbox relay on ${tls ? 'wss' : 'ws'}://${address}:${port}/`)
+  if (opts.exit) startExit()
 })
+
+// ---- --exit: exit.js in this process, connected over a loopback-only plain listener (no certificate needed) ----
+let exitAddr = null
+function startExit () {
+  const loop = createHttpServer(onRequest)
+  loop.on('upgrade', onUpgrade)
+  loop.listen(0, '127.0.0.1', async () => {
+    try {
+      const { startExit } = await import('./exit.js')
+      const exit = await startExit({ relay: `ws://127.0.0.1:${loop.address().port}/`, log,
+        allow: opts['exit-allow'].split(',').map(s => s.trim()).filter(Boolean), allowAny: opts['exit-allow-any'],
+        key: opts['exit-key'], tun: opts['exit-tun'] })
+      exitAddr = exit.addr
+      for (const c of peers.values()) if (c.addr !== exitAddr) sendJSON(c, { type: 'exit', exit: exitAddr }) // those already here
+      log(`announcing the exit ${short(exitAddr)} in every welcome`)
+    } catch (e) { console.error(`--exit: ${e.message}`); process.exit(1) }
+  })
+}

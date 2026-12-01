@@ -5,11 +5,18 @@
   "type": "module",
   "author": "Andrew Johnston",
   "license": "MIT",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "gen-cert": "node gen-cert.js",
     "start-web": "node serve.js",
     "start-relay": "node relay.js",
-    "test": "node relay-test.js && node p2p-test.js"
+    "test": "node tests/relay-test.js && node tests/gen-cert-test.js && node tests/serve-test.js && node tests/p2p-test.js",
+    "exit": "node exit.js",
+    "test:exit": "node tests/exit-test.js"
+  },
+  "optionalDependencies": {
+    "node-datachannel": "^0.33.7"
   }
 }
