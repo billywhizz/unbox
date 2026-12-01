@@ -1,0 +1,14 @@
+{
+  "name": "unbox",
+  "version": "0.1.0",
+  "description": "a simple way to create tiny linux machines and connect them together reasonably securely",
+  "main": "serve.js",
+  "author": "Andrew Johnston",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "postinstall": "node xterm-scrollbar-patch.js"
+  },
+  "dependencies": {}
+}
