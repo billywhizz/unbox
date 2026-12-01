@@ -3,79 +3,49 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>unkernel xterm</title>
-<link rel="stylesheet" href="xterm.css">
-<script src="xterm.js"></script>
-<script src="addon-fit.js"></script>
+<title>unbox</title>
 <style>
-html, body { 
-  margin: 0; 
-  height: 100%; 
-  background-color: #272822; 
+:root {
+  --bg: #272822; --bg2: #3e3d32; --line: #49483e; --fg: #f8f8f2; --dim: #75715e;
+  --red: #f92672; --orange: #fd971f; --yellow: #e6db74; --green: #a6e22e; --blue: #66d9ef; --purple: #ae81ff;
 }
-#status {
-  border: 4px solid #171812; 
-  position: absolute; 
-  top: 0px; 
-  left: 0px; 
-  right: 0px; 
-  height: 90px;
-  max-height: 90px;
-  margin: 0; 
-  color: #a6a69c; 
-  font: 11px/1.35 ui-monospace, monospace; 
-  white-space: pre-wrap; 
-  overflow: auto;
-  scrollbar-width: none;
-  padding: 4px;
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; padding: 16px; max-width: 980px; }
+h1 { font-size: 13px; margin: 0 0 4px; color: var(--green); }
+h1 span { color: var(--dim); font-weight: normal; }
+h2 { font-size: 13px; margin: 24px 0 6px; color: var(--orange); font-weight: normal; }
+h2::before { content: '## '; color: var(--dim); }
+p { margin: 4px 0; }
+.dim { color: var(--dim); }
+.id { color: var(--blue); word-break: break-all; }
+.ip { color: var(--purple); }
+.ok { color: var(--green); }
+.bad { color: var(--red); }
+.warn { color: var(--yellow); }
+table { border-collapse: collapse; margin: 4px 0; }
+th { text-align: left; color: var(--dim); font-weight: normal; padding: 2px 16px 2px 0; border-bottom: 1px solid var(--line); }
+td { padding: 2px 16px 2px 0; vertical-align: top; }
+input, select, button {
+  font: inherit; color: var(--fg); background: var(--bg2); border: 1px solid var(--line); padding: 1px 6px; margin: 2px 4px 2px 0;
 }
-#terminal {
-  border: 4px solid #171812; 
-  background-color: #272822; 
-  position: absolute; 
-  top: 98px; 
-  left: 0px; 
-  right: 0px; 
-  bottom: 0px; 
-  padding: 4px;
-}
-.xterm .xterm-scrollable-element > .scrollbar { display: none !important; }
+input:focus, select:focus { outline: 1px solid var(--blue); }
+button { cursor: pointer; color: var(--green); }
+button:hover { border-color: var(--green); }
+button.danger { color: var(--red); }
+button.danger:hover { border-color: var(--red); }
+button:disabled { color: var(--dim); cursor: default; border-color: var(--line); }
+.box { border: 1px solid var(--line); padding: 6px 10px; margin: 6px 0; }
+.box.alert { border-color: var(--red); }
+#error { color: var(--red); white-space: pre-wrap; }
+a { color: var(--blue); }
 </style>
 </head>
 <body>
-<div id="terminal"></div>
-<pre id="status"></pre>
-<script>
-const term = new Terminal({
-  fontFamily: 'monospace',
-  fontSize: 11,
-  overviewRuler: { width: 0 },
-  theme: {
-    background: '#272822', foreground: '#f8f8f2', cursor: '#f8f8f2',
-    black: '#333333', red: '#C4265E', green: '#86B42B', yellow: '#B3B42B',
-    blue: '#6A7EC8', magenta: '#8C6BC8', cyan: '#56ADBC', white: '#e3e3dd',
-    brightBlack: '#666666', brightRed: '#f92672', brightGreen: '#A6E22E', brightYellow: '#e2e22e',
-    brightBlue: '#819aff', brightMagenta: '#AE81FF', brightCyan: '#66D9EF', brightWhite: '#f8f8f2',
-  },
-})
-const fitAddon = new FitAddon.FitAddon()
-term.loadAddon(fitAddon)
-term.open(document.getElementById('terminal'))
-fitAddon.fit()
-term.focus()
-let resizeTimer = null
-window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => fitAddon.fit(), 100) })
-globalThis.unkernelConsole = {
-  write (bytes) {
-    term.write(bytes)
-  },
-  attach ({ input, resize }) {
-    term.onData(input)
-    term.onResize(({ cols, rows }) => resize(cols, rows))
-    resize(term.cols, term.rows)
-  },
-}
-</script>
-<script type="module" src="index.js"></script>
+<h1>unbox <span>tiny linux machines in browser tabs, connected peer to peer</span></h1>
+<p class="dim">Each machine is Linux (compiled to WebAssembly) running in its own tab. Machines reach each other over
+WebRTC with WireGuard inside; the relay only introduces them. Nobody reaches a machine unless you allow it.</p>
+<div id="error"></div>
+<div id="app"><p class="dim">loading…</p></div>
+<script type="module" src="home.js"></script>
 </body>
 </html>

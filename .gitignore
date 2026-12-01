@@ -1,2 +1,4 @@
 *.pem
 PLAN.md
+scratch/
+*.txt

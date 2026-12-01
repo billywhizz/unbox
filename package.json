@@ -1,14 +1,14 @@
 {
   "name": "unbox",
   "version": "0.1.0",
-  "description": "a simple way to create tiny linux machines and connect them together reasonably securely",
-  "main": "serve.js",
-  "author": "Andrew Johnston",
+  "description": "Tiny Linux machines in browser tabs, connected peer to peer (WebRTC + WireGuard)",
   "type": "module",
+  "author": "Andrew Johnston",
   "license": "MIT",
+  "engines": { "node": ">=22" },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "postinstall": "node xterm-scrollbar-patch.js"
-  },
-  "dependencies": {}
+    "start": "node serve.js",
+    "relay": "node relay.js",
+    "test": "node relay-test.js && node p2p-test.js"
+  }
 }

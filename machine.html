@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unbox machine</title>
+<link rel="stylesheet" href="xterm.css">
+<script src="xterm.js"></script>
+<script src="addon-fit.js"></script>
+<style>
+html, body { 
+  margin: 0; 
+  height: 100%; 
+  background-color: #272822; 
+}
+#status {
+  border: 4px solid #171812; 
+  position: absolute; 
+  top: 0px; 
+  left: 0px; 
+  right: 0px; 
+  height: 90px;
+  max-height: 90px;
+  margin: 0; 
+  color: #a6a69c; 
+  font: 11px/1.35 ui-monospace, monospace; 
+  white-space: pre-wrap; 
+  overflow: auto;
+  scrollbar-width: none;
+  padding: 4px;
+}
+#terminal {
+  border: 4px solid #171812; 
+  background-color: #272822; 
+  position: absolute; 
+  top: 98px; 
+  left: 0px; 
+  right: 0px; 
+  bottom: 0px; 
+  padding: 4px;
+}
+.xterm .xterm-scrollable-element > .scrollbar { display: none !important; }
+.ask {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 10;
+  background-color: #3e3d32;
+  color: #f8f8f2;
+  border: 2px solid #f92672;
+  padding: 6px 8px;
+  font: 12px/1.6 ui-monospace, monospace;
+}
+.ask button {
+  margin-left: 6px;
+  background-color: #272822;
+  color: #a6e22e;
+  border: 1px solid #75715e;
+  font: inherit;
+  cursor: pointer;
+}
+#connect-to {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 340px;
+  z-index: 5;
+  background-color: #3e3d32;
+  color: #f8f8f2;
+  border: 1px solid #75715e;
+  padding: 2px 6px;
+  font: 11px/1.5 ui-monospace, monospace;
+}
+#connect-to:focus { outline: 1px solid #66d9ef; }
+</style>
+</head>
+<body>
+<div id="terminal"></div>
+<pre id="status"></pre>
+<input id="connect-to" hidden placeholder="connect to: paste a machine link, Enter" spellcheck="false">
+<script>
+const term = new Terminal({
+  fontFamily: 'monospace',
+  fontSize: 11,
+  overviewRuler: { width: 0 },
+  theme: {
+    background: '#272822', foreground: '#f8f8f2', cursor: '#f8f8f2',
+    black: '#333333', red: '#C4265E', green: '#86B42B', yellow: '#B3B42B',
+    blue: '#6A7EC8', magenta: '#8C6BC8', cyan: '#56ADBC', white: '#e3e3dd',
+    brightBlack: '#666666', brightRed: '#f92672', brightGreen: '#A6E22E', brightYellow: '#e2e22e',
+    brightBlue: '#819aff', brightMagenta: '#AE81FF', brightCyan: '#66D9EF', brightWhite: '#f8f8f2',
+  },
+})
+const fitAddon = new FitAddon.FitAddon()
+term.loadAddon(fitAddon)
+term.open(document.getElementById('terminal'))
+fitAddon.fit()
+term.focus()
+let resizeTimer = null
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => fitAddon.fit(), 100) })
+globalThis.unkernelConsole = {
+  focus () { term.focus() },
+  write (bytes) {
+    term.write(bytes)
+  },
+  attach ({ input, resize }) {
+    term.onData(input)
+    term.onResize(({ cols, rows }) => resize(cols, rows))
+    resize(term.cols, term.rows)
+  },
+}
+</script>
+<script type="module" src="machine.js"></script>
+</body>
+</html>

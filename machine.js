@@ -1,76 +1,78 @@
-// host2.js: host.js (kept as the reference) with pluggable network backends (also ?net=mesh: net-mesh.js, peer-to-peer
-// WireGuard over WebRTC, [&stun=stun:HOST:PORT] [&exit=wg: + the default route via wgr0]): ?net=tap (net-frames.js, Ethernet frames
-// over a WebSocket to a TAP on the sandbox) or ?net=wg (net-wg.js, WireGuard in the page: sanstun in wasm, ciphertext
-// over a WebSocket to the relay and on to kernel WireGuard). ?relay=ws://HOST:PORT (default: this page's host, 8096).
+// machine.js: one unbox machine in this tab (machine.html?n=N[&peer=<id>.<n>...][&relay=wss://...][&cmdline=|&append=]).
 //
-// Browser sanity check: our unkernel host (repos/joos/runtime/unkernel.js) ported
-// to a page. Same imports: WASI preview 1 subset (console, clocks, random, argv,
-// the initrd as the file "initrd"), JSPI task switching, every device stubbed.
-// Differences from the lo host: poll_oneoff and sched_yield can't block the
-// page, so they suspend (JSPI) and resume on a timer or a key; output goes to
-// a <pre> with escape sequences stripped. Files: kernel.wasm, initrd.cpio.
+// A Linux kernel built to wasm (unkernel: Linux 7.3 + an aarch64 CPU emulator, kernel.wasm) and an initramfs
+// (initrd.cpio: joos init + busybox), run with a small host: a WASI preview 1 subset (console, clocks, random, argv,
+// the initrd as the file "initrd"), JSPI task switching, the kwnet network device (net-p2p.js) and the kwblk disk
+// (IndexedDB). The machine's settings (name, memory, disk) come from the landing page's registry (identity.js).
 //
-// A page can bring its own terminal (xterm.html): it sets globalThis.unkernelConsole =
-// { write (bytes), attach ({ input (string), resize (cols, rows) }) } before loading this module.
-// write() gets the console bytes raw (a copy); attach() is called once the host can take input,
-// and resize() becomes the kernel's console size (wasm_driver_console_size: rows << 16 | cols;
-// hvc_wasm picks it up on the console IRQ and the foreground process gets SIGWINCH).
+// The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes), attach ({ input (string),
+// resize (cols, rows) }) } before loading this module); the window size becomes the kernel's console size
+// (wasm_driver_console_size: rows << 16 | cols; the foreground process gets SIGWINCH).
+import { identity, machine as machineRecord, relayUrl, diskDb, MACHINES, short } from './identity.js'
 
-const ext = globalThis.unkernelConsole ?? null
-const term = document.getElementById('term')
+const ext = globalThis.unkernelConsole
 const statusEl = document.getElementById('status')
 const t0 = performance.now()
 const marks = []
-const logger = {
-  error: e => console.error(e),
-  log: msg => {
-    statusEl.textContent = msg
-  }
+const mark = name => { marks.push(`${(performance.now() - t0).toFixed(1).padStart(8)} ms  ${name}`); statusEl.textContent = marks.join('\n') }
+const fail = msg => { mark(`ERROR: ${msg}`); throw new Error(msg) }
+// Anything that escapes (a throw in module code, a rejected promise) goes to the status too.
+window.addEventListener('error', e => mark(`ERROR: ${e.error?.stack ?? e.message}`))
+window.addEventListener('unhandledrejection', e => mark(`ERROR: ${e.reason?.stack ?? e.reason}`))
+
+// A peer knocks on this machine and the allow-list doesn't know it. Resolves 'allow', 'block' or 'ignore'.
+function askUser ({ addr, ip }) {
+  return new Promise(resolve => {
+    const bar = document.createElement('div')
+    bar.className = 'ask'
+    bar.textContent = `${short(addr)} (${ip}) wants to connect to this machine `
+    for (const answer of ['allow', 'block', 'ignore']) {
+      const button = document.createElement('button')
+      button.textContent = answer
+      button.onclick = () => { bar.remove(); resolve(answer) }
+      bar.append(button)
+    }
+    document.body.append(bar)
+  })
 }
-//const mark = name => { marks.push(`${(performance.now() - t0).toFixed(1).padStart(8)} ms  ${name}`); statusEl.textContent = marks.join('\n') }
-const mark = name => { marks.push(`${(performance.now() - t0).toFixed(1).padStart(8)} ms  ${name}`); logger.log(marks.join('\n')) }
-//const fail = msg => { statusEl.classList.remove('hidden'); statusEl.textContent = `${marks.join('\n')}\nERROR: ${msg}`; throw new Error(msg) }
-const fail = msg => { logger.error(msg); throw new Error(msg) }
-// Anything that escapes (a throw in module code, a rejected promise) goes to the status line too.
-//const showError = e => { statusEl.classList.remove('hidden'); statusEl.textContent =`${marks.join('\n')}\nERROR: ${e?.stack ?? e?.message ?? e}` }
-const showError = e => { logger.log(`${marks.join('\n')}\nERROR: ${e?.stack ?? e?.message ?? e}`) }
-window.addEventListener('error', e => showError(e.error ?? e.message))
-window.addEventListener('unhandledrejection', e => showError(e.reason))
 
 if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
-  fail('this browser has no JSPI (WebAssembly.Suspending / promising)')
+  fail('this browser has no JSPI (WebAssembly.Suspending / promising): use a recent Chrome')
 
+// ---- which machine: ?n=, registered on the landing page; this browser's identity ----
 const params = new URLSearchParams(location.search)
-const MEM_MIB = Number(params.get('mem') ?? 64)
-// The kernel's default command line is its custom section unkernel.cmdline (the build puts joos init's
-// settings there); quiet is added. ?cmdline= replaces it, ?append= adds to it.
-let CMDLINE = params.get('cmdline')
+const N = Number(params.get('n') ?? 0)
+const home = () => { location.replace(`./${location.search}`) } // the landing page, with the same parameters
+const me = await identity()
+if (!me) { home(); throw new Error('no identity yet') }
+const machine = Number.isInteger(N) && N >= 0 && N < MACHINES ? await machineRecord(N) : null
+if (!machine) { home(); throw new Error(`no machine ${N}`) }
+document.title = `${machine.name} - unbox`
+// One tab per machine: a Web Lock held until the tab goes away (the landing page lists the held ones as running).
+const mine = await new Promise(resolve => navigator.locks.request(`unbox-machine-${N}`, { ifAvailable: true },
+  lock => { resolve(!!lock); return lock ? new Promise(() => {}) : undefined }))
+if (!mine) fail(`${machine.name} is already running in another tab`)
+
+const MEM_MIB = machine.mem
+let CMDLINE = params.get('cmdline') // replaces the kernel's own command line; ?append= adds to it
 
 // ---- memory, before the compile ----
 // Allocated first: after a streaming compile Chrome failed it with "WebAssembly.Memory(): could not allocate
-// memory" (2026-11-28; a 32-bit wasm memory reserves GiBs of address space for its guards, and the tab's budget
-// for that is limited). unkernel's lowered kernel takes a 32-bit memory; a memory64 kernel gets a new one below.
+// memory" (a 32-bit wasm memory reserves GiBs of address space for its guards, and the tab's budget is limited).
 const pages = MEM_MIB * 16
 function newMemory (memory64) {
   const desc = memory64 ? { initial: BigInt(pages), maximum: BigInt(pages), address: 'i64' } : { initial: pages, maximum: pages }
   try { return new WebAssembly.Memory(desc) } catch (e) { mark(`memory allocation failed once: ${e.message}`); return null }
 }
-// ?kernel=<file> loads another kernel (kernel64.wasm: our wasm64 build, memory64; a name ending in 64.wasm gets a
-// memory64 memory up front instead of a 32-bit one first: every wasm memory reserves address space).
-const KERNEL = (params.get('kernel') ?? 'kernel.wasm').replace(/[^\w.-]/g, '')
-const WANT64 = /64\.wasm$/.test(KERNEL)
-let memory = newMemory(WANT64)
-if (!memory) { await new Promise(r => setTimeout(r, 0)); memory = newMemory(WANT64) }
+let memory = newMemory(false)
+if (!memory) { await new Promise(r => setTimeout(r, 0)); memory = newMemory(false) }
 if (!memory) fail('could not allocate the guest memory')
-mark(`memory allocated (${MEM_MIB} MiB${WANT64 ? ', memory64' : ''})`)
+mark(`${machine.name}: memory allocated (${MEM_MIB} MiB)`)
 
-// ---- network: ?net=tap | wg (1 = tap), pluggable backends ----
-// A backend's connect({ url, onFrame, log }) resolves to { ip, gw, send(frame), stats, close() }: send() takes one
-// Ethernet frame from the guest, onFrame(frame) gets one for it. net-frames.js: frames to a TAP on the sandbox
-// (tools/unkernel-relay.js /tap). net-wg.js: WireGuard in the page (relay /wg, kernel WireGuard wgr0 on the sandbox).
-// Connected while the kernel loads; the boot waits for it (joos_ip/joos_gw go on the command line).
-const NET = params.get('net') === '1' ? 'tap' : params.get('net')
-const RELAY = (params.get('relay') ?? `ws://${location.hostname}:8096`).replace(/\/+$/, '')
+// ---- network: net-p2p.js over the relay ----
+// A backend's connect() resolves to { ip, gw, send(frame), stats, close() }: send() takes one Ethernet frame from the
+// guest, onFrame(frame) gets one for it. Connected while the kernel loads; if the relay can't be reached the machine
+// boots without a network.
 const rxq = [] // frames for the guest it hasn't taken yet
 let net = null, onFrame = null
 const rxStats = { queued: 0, dropped: 0 }
@@ -79,91 +81,75 @@ function deliver (f) {
   rxq.push(f); rxStats.queued++
   onFrame?.() // set once the IRQ state exists; frames before that wait in rxq
 }
-const netReady = NET && (async () => {
-  if (NET === 'wg') {
-    const [{ connect }, module] = await Promise.all([import('./net-wg.js'), WebAssembly.compileStreaming(fetch('sanstun.wasm'))])
-    return connect({ url: `${RELAY}/wg`, module, onFrame: deliver, log: mark })
+const RELAY = await relayUrl(params)
+const netReady = (async () => {
+  const [{ connect }, module] = await Promise.all([import('./net-p2p.js'), WebAssembly.compileStreaming(fetch('sanstun.wasm'))])
+  const c = await connect({ relay: RELAY, module, me, n: N, onFrame: deliver, log: mark, ask: askUser,
+    iceServers: params.getAll('stun').map(urls => ({ urls })) })
+  const share = new URL('./', location.href)
+  share.searchParams.set('peer', c.addr)
+  if (params.get('relay')) share.searchParams.set('relay', params.get('relay'))
+  mark(`this machine: ${c.addr}\nothers connect with: ${share}`)
+  for (const a of params.getAll('peer')) c.knock(a)
+  // Knocks from elsewhere: the landing page ("connect" with this machine running) over a BroadcastChannel, and the
+  // "connect to" field (a shared link or a bare <id>.<n>).
+  const bc = new BroadcastChannel('unbox')
+  bc.onmessage = e => {
+    if (e.data?.type !== 'knock' || e.data.n !== N) return
+    c.knock(e.data.peer)
+    bc.postMessage({ type: 'knocking', n: N, peer: e.data.peer })
   }
-  if (NET === 'mesh') { // peer to peer: WireGuard over WebRTC data channels, the relay only for signaling
-    const [{ connect }, module] = await Promise.all([import('./net-mesh.js'), WebAssembly.compileStreaming(fetch('sanstun.wasm'))])
-    const iceServers = params.getAll('stun').map(urls => ({ urls }))
-    return connect({ url: `${RELAY}/mesh`, module, onFrame: deliver, log: mark, iceServers, exit: params.get('exit') }) // ?exit=wg: + wgr0
-  }
-  if (NET === 'tap') {
-    const { connect } = await import('./net-frames.js')
-    return connect({ url: `${RELAY}/tap`, onFrame: deliver, log: mark })
-  }
-  throw new Error(`?net=${NET}: use tap (or 1), wg or mesh`)
+  const field = document.getElementById('connect-to')
+  field.hidden = false
+  field.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return
+    const v = field.value.trim()
+    let peer = v
+    try { peer = new URL(v).searchParams.get('peer') ?? v } catch {}
+    field.value = ''
+    c.knock(peer)
+    ext.focus?.()
+  })
+  return c
 })()
 
-// ---- disk: ?disk=SIZE (e.g. 1G, 512M) [&machine=ID] ----
-// One kwblk disk (wda, mounted on /root by joos init; joos_disk_format=1 formats a blank one on first boot), kept
-// in IndexedDB per machine: database `unkernel-machine-<ID>`, store `chunks` (64 KiB chunks keyed by index; a
-// missing chunk reads as zeros, an all-zero one is deleted), store `meta` ({ size, created }). Without ?machine= the
-// page makes a new ID and puts it in the URL, so a reload is the same machine and a new tab a new one. A Web Lock
-// per machine keeps a second tab off the same disk. Disk size is fixed when the machine is made.
-const DISK = params.get('disk')
+// ---- disk: the machine's disk size (landing page), kept in IndexedDB ----
+// One kwblk disk (wda, mounted on /root by joos init; joos_disk_format=1 formats a blank one on first boot), in the
+// database diskDb(N): store `chunks` (64 KiB chunks keyed by index; a missing chunk reads as zeros, an all-zero one
+// is deleted), store `meta` ({ size, created }). The size is fixed when the disk is made.
 const CHUNK = 65536
-let machine = params.get('machine')
 let disk = null // { db, size, cache: Map<index, Uint8Array>, dirty: Set<index>, stats }
 const parseSize = s => { const m = /^(\d+)([KMG]?)$/i.exec(s ?? ''); return m ? Number(m[1]) * { '': 1, K: 1024, M: 1 << 20, G: 1 << 30 }[m[2].toUpperCase()] : NaN }
 const idb = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error) })
 const txDone = t => new Promise((resolve, reject) => { t.oncomplete = () => resolve(); t.onerror = t.onabort = () => reject(t.error) })
-const diskReady = DISK && (async () => {
-  if (!machine) {
-    // (crypto.randomUUID and navigator.locks exist only in secure contexts; http://172.16.0.2 isn't one)
-    machine = [...crypto.getRandomValues(new Uint8Array(4))].map(b => b.toString(16).padStart(2, '0')).join('')
-    params.set('machine', machine)
-    history.replaceState(null, '', `${location.pathname}?${params}`)
-  }
-  if (!/^[\w-]{1,64}$/.test(machine)) throw new Error(`bad machine id "${machine}"`)
-  // One tab per machine: a Web Lock held until the page goes away, or (no navigator.locks: not a secure context)
-  // a BroadcastChannel question every tab of this origin answers for the machine it runs.
-  let locked
-  if (navigator.locks) {
-    locked = await new Promise(resolve => navigator.locks.request(`unkernel-machine-${machine}`, { ifAvailable: true },
-      lock => { resolve(!!lock); return lock ? new Promise(() => {}) : undefined }))
-  } else {
-    const bc = new BroadcastChannel('unkernel-machines')
-    locked = await new Promise(resolve => {
-      const t = setTimeout(() => resolve(true), 250)
-      bc.onmessage = e => { if (e.data?.have === machine) { clearTimeout(t); resolve(false) } }
-      bc.postMessage({ ask: machine })
-    })
-    if (locked) bc.onmessage = e => { if (e.data?.ask === machine) bc.postMessage({ have: machine }) }
-  }
-  if (!locked) throw new Error(`machine ${machine} is already running in another tab`)
-  const open = indexedDB.open(`unkernel-machine-${machine}`, 1)
+const diskReady = machine.disk && (async () => {
+  const open = indexedDB.open(diskDb(N), 1)
   open.onupgradeneeded = () => { open.result.createObjectStore('chunks'); open.result.createObjectStore('meta') }
   const db = await idb(open)
   let meta = await idb(db.transaction('meta').objectStore('meta').get('disk'))
   if (!meta) {
-    const size = parseSize(DISK)
-    if (!(size >= 1 << 20) || size % CHUNK) throw new Error(`?disk=${DISK}: a size of at least 1M, a multiple of 64K (e.g. 1G)`)
+    const size = parseSize(machine.disk)
+    if (!(size >= 1 << 20) || size % CHUNK) throw new Error(`disk size ${machine.disk}: at least 1M, a multiple of 64K (e.g. 1G)`)
     meta = { size, created: new Date().toISOString() }
     const t = db.transaction('meta', 'readwrite'); t.objectStore('meta').put(meta, 'disk'); await txDone(t)
   }
-  disk = { db, size: meta.size, created: meta.created, fresh: false, cache: new Map(), dirty: new Set(), timer: null,
+  disk = { db, size: meta.size, created: meta.created, cache: new Map(), dirty: new Set(), timer: null,
     stats: { reads: 0, writes: 0, flushes: 0, loaded: 0, stored: 0 } }
   return disk
 })()
 
 // ---- load ----
-
-// compileStreaming on a cacheable response (the server sends an ETag): Chrome
-// keeps the module's optimized code in its own code cache, keyed on the HTTP
-// cache entry, once enough of it has tiered up (a few seconds after a load).
-// ?stream=0 compiles from bytes instead (never cached), for comparison.
-const STREAM = params.get('stream') !== '0'
-const [kernelResp, initrdResp] = await Promise.all([fetch(KERNEL), fetch('initrd.cpio')])
-if (!kernelResp.ok || !initrdResp.ok) fail(`fetch failed: ${KERNEL} ${kernelResp.status}, initrd.cpio ${initrdResp.status}`)
+// compileStreaming on a cacheable response: Chrome keeps the module's optimized code in its code cache, keyed on the
+// HTTP cache entry, once enough of it has tiered up (a few seconds after a load).
+const [kernelResp, initrdResp] = await Promise.all([fetch('kernel.wasm'), fetch('initrd.cpio')])
+if (!kernelResp.ok || !initrdResp.ok) fail(`fetch failed: kernel.wasm ${kernelResp.status}, initrd.cpio ${initrdResp.status}`)
 const kernelCopy = kernelResp.clone() // the import types are read from the bytes
 const [module, bytes, initrd] = await Promise.all([
-  STREAM ? WebAssembly.compileStreaming(kernelResp) : kernelResp.arrayBuffer().then(b => WebAssembly.compile(b)),
+  WebAssembly.compileStreaming(kernelResp),
   kernelCopy.arrayBuffer().then(b => new Uint8Array(b)),
   initrdResp.arrayBuffer().then(b => new Uint8Array(b)),
 ])
-mark(`fetched + compiled (${STREAM ? 'compileStreaming' : 'compile(bytes)'}): kernel ${(bytes.length / 1048576).toFixed(1)} MiB, initrd ${(initrd.length / 1048576).toFixed(1)} MiB`)
+mark(`fetched + compiled: kernel ${(bytes.length / 1048576).toFixed(1)} MiB, initrd ${(initrd.length / 1048576).toFixed(1)} MiB`)
 
 // The import section, read from the binary: an i64 result must be a BigInt.
 function readImports (b) {
@@ -198,30 +184,31 @@ function readImports (b) {
 const { imports: importList, memory: memImport } = readImports(bytes)
 // Added before " -- " if there is one: what follows it is init's argv (joos init's program).
 const appendArg = (c, a) => { const i = c.indexOf(' -- '); return i < 0 ? `${c} ${a}` : `${c.slice(0, i)} ${a}${c.slice(i)}` }
+// The kernel's default command line is its custom section unkernel.cmdline (joos init's settings); quiet is added.
 if (CMDLINE === null) {
   const s = WebAssembly.Module.customSections(module, 'unkernel.cmdline')
   CMDLINE = appendArg(s.length ? new TextDecoder().decode(new Uint8Array(s[0])) : 'console=hvc0 rdinit=/init', 'quiet')
 }
 if (params.get('append')) CMDLINE = appendArg(CMDLINE, params.get('append'))
-// As the lo host's --tap: joos init configures eth0, and the program starts through /bin/kwnet-offload (every
-// backend needs kwnet's TSO/SG/checksum offloads off: a TAP passes frames as they are, and net-wg.js encrypts each
-// IP packet as it is).
-if (netReady) {
-  try { net = await netReady } catch (e) { fail(e.message) }
-  mark(`network (${NET}): guest ${net.ip} gw ${net.gw}`)
-  CMDLINE = appendArg(CMDLINE, `joos_ip=${net.ip} joos_gw=${net.gw}`)
+// Program arguments on the kernel command line are percent-encoded (joos init decodes them): no spaces or quotes.
+const pct = s => s.replace(/[^A-Za-z0-9._\/=:,@+-]/g, c => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`)
+try { net = await netReady } catch (e) { mark(`no network: ${e.message}`) }
+if (net) {
+  // joos init's joos_ip gives a /30; the mesh needs a /8 (every peer reached through the made-up gateway), so the
+  // guest program is wrapped in a busybox sh that sets eth0 up first, then starts through /bin/kwnet-offload (kwnet's
+  // TSO/SG/checksum offloads off: each IP packet is encrypted as it is).
   const i = CMDLINE.indexOf(' -- '), argc = /(^| )joos_argc=(\d+)/.exec(CMDLINE)
-  if (i >= 0 && argc) CMDLINE = `${CMDLINE.slice(0, i).replace(/(^| )joos_argc=\d+/, `$1joos_argc=${Number(argc[2]) + 2}`)} -- /bin/kwnet-offload eth0${CMDLINE.slice(i + 3)}`
-  else mark('network: no "joos_argc=N -- PROGRAM" on the command line; kwnet offloads stay on')
+  if (i < 0 || !argc) fail('network: the kernel command line has no "joos_argc=N -- PROGRAM"')
+  const script = `ip addr add ${net.ip}/8 dev eth0; ip link set eth0 up; ip route add default via ${net.gw}; exec /bin/kwnet-offload eth0 "$@"`
+  CMDLINE = `${CMDLINE.slice(0, i).replace(/(^| )joos_argc=\d+/, `$1joos_argc=${Number(argc[2]) + 4}`)} -- /bin/sh -c ${pct(script)} sh${CMDLINE.slice(i + 3)}`
 }
 if (diskReady) {
   try { await diskReady } catch (e) { fail(e.message) }
-  mark(`disk: machine ${machine}, ${(disk.size / 1048576).toFixed(0)} MiB in IndexedDB (made ${disk.created})`)
+  mark(`disk: ${(disk.size / 1048576).toFixed(0)} MiB in IndexedDB (made ${disk.created})`)
   CMDLINE = appendArg(CMDLINE, 'joos_disk=wda joos_disk_format=1')
 }
 
-if (memImport.memory64 && !WANT64) { memory = newMemory(true); if (!memory) fail('could not allocate a memory64 guest memory') }
-if (!memImport.memory64 && WANT64) fail(`${KERNEL} imports a 32-bit memory: rename it (names ending in 64.wasm get memory64)`)
+if (memImport.memory64) { memory = newMemory(true); if (!memory) fail('could not allocate a memory64 guest memory') }
 const u8 = new Uint8Array(memory.buffer)
 const dv = new DataView(memory.buffer)
 
@@ -229,38 +216,9 @@ const dv = new DataView(memory.buffer)
 
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
-let outText = ''
-let escape = '' // an escape sequence being skipped
-function consoleWrite (p, len) {
-  if (ext) { ext.write(u8.slice(p, p + len)); return }
-  const s =decoder.decode(u8.subarray(p, p + len), { stream: true })
-  for (const c of s) {
-    if (escape) { escape += c; if (escape.length > 1 && /[A-Za-z~]/.test(c) && !(escape.length === 2 && c === '[')) escape = ''; continue }
-    if (c === '\x1b') { escape = c; continue }
-    if (c === '\r') continue
-    if (c === '\b') { outText = outText.slice(0, -1); continue }
-    if (c === '\x07') continue
-    outText += c
-  }
-  if (outText.length > 200000) outText = outText.slice(-150000)
-  term.textContent = outText
-  term.scrollTop = term.scrollHeight
-}
-
+function consoleWrite (p, len) { ext.write(u8.slice(p, p + len)) }
 const input = []
 function pushInput (s) { for (const b of encoder.encode(s)) input.push(b); raise(IRQ_CONSOLE); wake() }
-if (!ext) {
-  term.addEventListener('keydown', e => {
-    const keys = { Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b', ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D' }
-    let s = null
-    if (e.ctrlKey && e.key.length === 1) s = String.fromCharCode(e.key.toUpperCase().charCodeAt(0) & 0x1f)
-    else if (keys[e.key]) s = keys[e.key]
-    else if (e.key.length === 1 && !e.metaKey) s = e.key
-    if (s !== null) { e.preventDefault(); pushInput(s) }
-  })
-  term.addEventListener('paste', e => { e.preventDefault(); pushInput(e.clipboardData.getData('text')) })
-  term.focus()
-}
 
 // ---- kernel state shared with the host ----
 
@@ -280,7 +238,7 @@ function setConsoleSize (cols, rows) {
   raise(IRQ_CONSOLE)
   wake()
 }
-if (ext) ext.attach({ input: pushInput, resize: setConsoleSize })
+ext.attach({ input: pushInput, resize: setConsoleSize })
 let exited = false, switches = 0, firstOutput = false
 function finish (code, why) {
   if (exited) return
@@ -288,8 +246,8 @@ function finish (code, why) {
   mark(`exit ${code} (${why}), ${switches} task switches`)
   if (disk) {
     const s = disk.stats
-    diskPersist(true).then(() => mark(`disk ${machine}: ${s.reads} reads, ${s.writes} writes, ${s.flushes} flushes; ${s.loaded} chunks loaded, ${s.stored} stored`),
-      e => mark(`disk ${machine}: final write failed: ${e}`))
+    diskPersist(true).then(() => mark(`disk: ${s.reads} reads, ${s.writes} writes, ${s.flushes} flushes; ${s.loaded} chunks loaded, ${s.stored} stored`),
+      e => mark(`disk: final write failed: ${e}`))
   }
 }
 

@@ -1,6 +1,7 @@
-// Static server for the unkernel browser sanity check (this directory).
-//   node serve.mjs [port, default 8095] [--max-age S, default 86400; 0: no-cache]   then open http://172.16.0.2:<port>/
-// Follows the kernel.wasm / initrd.cpio symlinks into repos/joos/build/unkernel.
+// Static server for this directory (the pages, kernel.wasm, initrd.cpio, sanstun.wasm).
+//   node serve.js [port, default 8095] [--max-age S, default 86400; 0: no-cache] [--cert FILE --key FILE]
+// With --cert/--key it serves https: ?net=p2p needs a secure context (WebCrypto), which plain http is only on
+// localhost.
 //
 // Caching (the user, 2026-11-28: cache everything, a hard reload gets the latest): every file is `max-age` of a
 // day (--max-age S; 0 gives `no-cache`: revalidate each load, 304 while unchanged). Every response has an ETag
@@ -9,7 +10,9 @@
 //
 // Compression: gzip when the request accepts it, for text, wasm and cpio over 1 KiB. Compressed bodies are
 // kept in memory per file until its ETag changes (kernel.wasm takes ~0.3 s to compress, once per build).
-import { createServer } from 'node:http'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
+import { readFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,11 +21,14 @@ import { gzip as gzipCb } from 'node:zlib'
 
 const gzip = promisify(gzipCb)
 const root = fileURLToPath(new URL('.', import.meta.url))
-const xtermRoot = fileURLToPath(new URL('../../../../web/node_modules/@xterm/', import.meta.url))
 const args = process.argv.slice(2)
 const ageAt = args.indexOf('--max-age')
 const maxAge = ageAt >= 0 ? Number(args.splice(ageAt, 2)[1]) : 86400
-if (!(maxAge >= 0)) { console.error('usage: node serve.mjs [port] [--max-age seconds]'); process.exit(1) }
+const option = name => { const at = args.indexOf(name); return at >= 0 ? args.splice(at, 2)[1] ?? '' : null }
+const cert = option('--cert'), key = option('--key')
+if (!(maxAge >= 0) || !cert !== !key) { console.error('usage: node serve.js [port] [--max-age seconds] [--cert FILE --key FILE]'); process.exit(1) }
+const tls = !!cert
+const createServer = handler => tls ? createHttpsServer({ cert: readFileSync(cert), key: readFileSync(key) }, handler) : createHttpServer(handler)
 const port = Number(args[0] ?? 8095)
 const cacheControl = maxAge === 0 ? 'no-cache' : `max-age=${maxAge}`
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -43,10 +49,9 @@ async function gzipped (file, etag) {
 
 createServer(async (req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '')
-  const base = root
-  const file = base === xtermRoot ? join(xtermRoot, path.slice('/xterm/'.length))
-    : join(root, path.endsWith('/') ? `${path}index.html` : path)
-  if (!file.startsWith(base)) { res.writeHead(403).end(); return }
+  const file = join(root, path.endsWith('/') ? `${path}index.html` : path)
+  // never: outside this directory, dot-files and directories (.git, .licenses), keys and certificates
+  if (!file.startsWith(root) || /(^|[/\\])\./.test(path) || /\.pem$/i.test(path)) { res.writeHead(403).end(); return }
   try {
     const st = await stat(file)
     const ext = extname(file)
@@ -71,4 +76,4 @@ createServer(async (req, res) => {
     res.writeHead(404).end('not found')
     console.log(`404 ${req.url}`)
   }
-}).listen(port, '0.0.0.0', () => console.log(`serving ${root} on http://0.0.0.0:${port}/ (cache-control: ${cacheControl})`))
+}).listen(port, '0.0.0.0', () => console.log(`serving ${root} on ${tls ? 'https' : 'http'}://0.0.0.0:${port}/ (cache-control: ${cacheControl})`))
