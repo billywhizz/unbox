@@ -199,7 +199,7 @@ if (net) {
   // TSO/SG/checksum offloads off: each IP packet is encrypted as it is).
   const i = CMDLINE.indexOf(' -- '), argc = /(^| )joos_argc=(\d+)/.exec(CMDLINE)
   if (i < 0 || !argc) fail('network: the kernel command line has no "joos_argc=N -- PROGRAM"')
-  const script = `ip addr add ${net.ip}/8 dev eth0; ip link set eth0 up; ip route add default via ${net.gw}; exec /bin/kwnet-offload eth0 "$@"`
+  const script = `ip link set lo up; ip addr add ${net.ip}/8 dev eth0; ip link set eth0 up; ip route add default via ${net.gw}; exec /bin/kwnet-offload eth0 "$@"`
   CMDLINE = `${CMDLINE.slice(0, i).replace(/(^| )joos_argc=\d+/, `$1joos_argc=${Number(argc[2]) + 4}`)} -- /bin/sh -c ${pct(script)} sh${CMDLINE.slice(i + 3)}`
 }
 if (diskReady) {

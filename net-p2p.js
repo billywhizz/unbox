@@ -51,14 +51,27 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   const send = (to, data) => { if (ready && ws.readyState === 1) ws.send(JSON.stringify({ type: 'send', to, data })) }
   function openRelay () {
     return new Promise((resolve, reject) => {
-      ws = new WebSocket(relay)
       ready = false
-      ws.onerror = () => reject(new Error(`relay ${relay}: connection failed`))
-      ws.onclose = e => {
-        ready = false
-        reject(new Error(`relay ${relay} closed (${e.code} ${e.reason})`))
-        if (!closed) { log(`relay closed (${e.code}${e.reason ? ` ${e.reason}` : ''}); reconnecting in ${RETRY / 1000} s`); setTimeout(reconnect, RETRY) }
+      try { ws = new WebSocket(relay) } catch (e) { log(`relay ${relay}: ${e.message}`); reject(e); return } // a bad URL: no retry
+      // Lost, once per socket: browsers fire error then close, Node 22's WebSocket only error for a refused
+      // connection (and leaves it CONNECTING), so either event ends this socket and schedules the next attempt.
+      const socket = ws
+      let ended = false
+      const lost = e => {
+        if (ended) return
+        ended = true
+        const was = ready
+        if (ws === socket) ready = false
+        reject(new Error(`relay ${relay}: ${e ? `closed (${e.code} ${e.reason})` : 'connection failed'}`))
+        if (socket.readyState !== WebSocket.CLOSED) socket.close()
+        if (!closed) {
+          log(was ? `relay closed${e ? ` (${e.code}${e.reason ? ` ${e.reason}` : ''})` : ''}; reconnecting in ${RETRY / 1000} s`
+            : `relay ${relay} unreachable; trying again in ${RETRY / 1000} s`)
+          setTimeout(reconnect, RETRY)
+        }
       }
+      ws.onerror = () => lost(null)
+      ws.onclose = e => lost(e)
       ws.onmessage = async e => {
         const m = JSON.parse(e.data)
         if (m.type === 'challenge') {
@@ -66,6 +79,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
           ws.send(JSON.stringify({ type: 'hello', id: me.id, machine: n, sig }))
         } else if (m.type === 'welcome') {
           ready = true
+          log(`relay ${relay}: connected`)
           resolve()
           for (const a of wanted) if (!peers.has(a)) knock(a)
         } else if (m.type === 'message') onMessage(m.from, m.data)
@@ -75,6 +89,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
       }
     })
   }
+  // a failed or lost connection is retried by onclose (the rejection itself needs no handling)
   const reconnect = () => { if (!closed) openRelay().catch(() => {}) }
   const retryTimers = new Map()
   function retry (a) {
@@ -89,6 +104,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     if (to === addr) { log('that is this machine'); return }
     wanted.add(to)
     await allow(t.id, n) // they may connect back to this machine
+    if (!ready) { log(`will knock on ${short(to)} once the relay is up`); return } // the welcome sends every wanted knock
     const ts = Date.now()
     send(to, { t: 'knock', to, wg: myWg, ts, sig: await signText(me, `unbox-knock-1\n${addr}\n${to}\n${myWg}\n${ts}`) })
     log(`knocking on ${short(to)}`)
@@ -238,7 +254,9 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   }
 
   const timer = setInterval(() => { for (const p of peers.values()) { x.st_tunnel_handle_timeout(p.tunnel, now()); events(p) } }, 250)
-  try { await openRelay() } catch (e) { closed = true; clearInterval(timer); throw e }
+  // The relay connects in the background: the guest's address is derived locally, so the machine boots without
+  // waiting for it; knocks made before it is up (?peer=) are sent when it welcomes us.
+  reconnect()
   log(`machine ${short(addr)}: guest ${ip}/8, gateway ${GATEWAY}`)
 
   return {

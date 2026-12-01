@@ -7,7 +7,8 @@
 // Faked (Node has neither): IndexedDB (in memory, per worker) and WebRTC (an RTCPeerConnection whose data channel is
 // a BroadcastChannel between the two workers; no ICE).
 // Checks: B knocks on A and A allows it; a WireGuard session; an IPv4 packet from B's guest arrives at A's guest
-// (and back) from the right source; C knocks on A and A ignores it, so no session and no route from C.
+// (and back) from the right source; C knocks on A and A ignores it, so no session and no route from C; D starts
+// with its relay down, comes up anyway, and connects once the relay starts.
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -113,7 +114,8 @@ if (isMainThread) {
     setTimeout(() => reject(new Error('relay did not start')), 5000)
   })
   const workers = []
-  const stop = code => { for (const w of workers) w.terminate(); relay.kill('SIGKILL'); process.exit(code) }
+  let lateRelay = null
+  const stop = code => { for (const w of workers) w.terminate(); relay.kill('SIGKILL'); lateRelay?.kill('SIGKILL'); process.exit(code) }
   let passed = 0
   const check = (cond, what) => {
     if (!cond) { console.error(`FAIL: ${what}\n--- relay log ---\n${relayLog}`); stop(1) }
@@ -122,8 +124,8 @@ if (isMainThread) {
   setTimeout(() => { console.error(`FAIL: timed out\n--- relay log ---\n${relayLog}`); stop(1) }, 30000).unref()
 
   // a page: messages from it are queued; next(type) waits for the next of that type
-  function page (name, answer) {
-    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { name, answer, relay: `ws://127.0.0.1:${port}/` } })
+  function page (name, answer, relayUrl = `ws://127.0.0.1:${port}/`) {
+    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { name, answer, relay: relayUrl } })
     workers.push(w)
     const queue = [], waiters = []
     w.on('message', m => {
@@ -169,6 +171,15 @@ if (isMainThread) {
   const statsC = await C.next('stats')
   check(statsC.stats.noroute === 1 && statsC.peers === 0, 'ignored: C has no peer and no route to A')
 
+  // D's relay isn't running when it starts: the machine must come up at once, and connect once the relay does
+  const port2 = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
+  const D = page('D', null, `ws://127.0.0.1:${port2}/`)
+  const d = await D.next('up')
+  check(d.connectMs < 2000, `D is up without its relay (connect() took ${d.connectMs} ms)`)
+  lateRelay = spawn(process.execPath, [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port2)], { stdio: 'ignore' })
+  await D.next('relay-up')
+  check(true, 'D connects once its relay starts (retried every 5 s)')
+
   console.log(`all ${passed} passed`)
   stop(0)
 } else {
@@ -191,12 +202,18 @@ if (isMainThread) {
   if (!refused || restored.id !== first.me.id || (await identity()).id !== first.me.id) throw new Error('identity backup/restore failed')
   const me = await identity()
   const frames = []
+  const t0 = Date.now()
   const net = await connect({
     relay, module, me, n: 0,
     onFrame: f => frames.push(f),
-    log: msg => { post({ type: 'log', msg }); if (msg.includes('established')) post({ type: 'established' }) },
+    log: msg => {
+      post({ type: 'log', msg })
+      if (msg.includes('established')) post({ type: 'established' })
+      if (msg.endsWith(': connected') && msg.startsWith('relay ')) post({ type: 'relay-up' })
+    },
     ask: async info => { post({ type: 'asked', addr: info.addr, ip: info.ip }); return answer ?? 'ignore' }
   })
+  const connectMs = Date.now() - t0
   const mac = [0x02, 0x00, ...net.ip.split('.').map(Number)]
   const ipBytes = s => s.split('.').map(Number)
   // an ARP request for the gateway: the page must answer. Not from A: A's guest stays silent until B's packet
@@ -213,7 +230,7 @@ if (isMainThread) {
       post({ type: 'frame', src: dot(12), dst: dot(16), payload: new TextDecoder().decode(ip.subarray(20, (ip[2] << 8) | ip[3])) })
     }
   }, 20)
-  post({ type: 'up', addr: net.addr, ip: net.ip, gw: net.gw })
+  post({ type: 'up', addr: net.addr, ip: net.ip, gw: net.gw, connectMs: connectMs })
 
   parentPort.on('message', m => {
     if (m.type === 'knock') net.knock(m.to)

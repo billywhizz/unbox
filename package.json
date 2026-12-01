@@ -7,8 +7,9 @@
   "license": "MIT",
   "engines": { "node": ">=22" },
   "scripts": {
-    "start": "node serve.js",
-    "relay": "node relay.js",
+    "gen-cert": "node gen-cert.js --",
+    "start-web": "node serve.js --cert cert.pem --key key.pem",
+    "start-relay": "node relay.js --cert cert.pem --key key.pem",
     "test": "node relay-test.js && node p2p-test.js"
   }
 }

@@ -36,8 +36,17 @@ allow / block / ignore prompt. Then, in the guests: `ip addr`, `ping <the other 
 Only Node.js (22 or later) is needed: no dependencies, no build step.
 
 ```sh
+node gen-cert.js relay.example.com                 # a self-signed cert.pem + key.pem (trust cert.pem in your browser)
 node relay.js --cert cert.pem --key key.pem        # wss:// on port 4000 (without --cert/--key: ws://)
-node serve.js 8095 --cert cert.pem --key key.pem   # the pages over https
+node serve.js --cert cert.pem --key key.pem   # the pages over https
+```
+
+or with npm scripts
+
+```sh
+npm run gen-cert
+npm run start-relay
+npm run start-web
 ```
 
 Pages need a secure context (https, or http on localhost). Point them at your relay by changing `DEFAULT_RELAY` in
@@ -59,6 +68,7 @@ between three pages, with IndexedDB and WebRTC faked).
 | `kernel.wasm`, `initrd.cpio` | the kernel and the initramfs (joos init + busybox) |
 | `relay.js` | the relay |
 | `serve.js` | a static file server for development (gzip, ETags, optional TLS) |
+| `gen-cert.js` | a self-signed TLS certificate and key (X.509 v3, ECDSA P-256, subjectAltName) |
 | `xterm.js`, `xterm.css`, `addon-fit.js` | the terminal |
 
 ## Licence
