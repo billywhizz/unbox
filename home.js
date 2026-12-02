@@ -1,10 +1,13 @@
 // home.js: the landing page. This browser's identity (create, back up, restore), its machines (create, open in a new
-// tab, delete; running or not from the machines' Web Locks), the allow-list, the relay setting, and "connect to" for
+// tab, delete; running or not from the machines' Web Locks; attach a disk), its disks (new, rename, clone, download as
+// .img.gz, upload an .img or .img.gz, delete), the allow-list, the relay setting, and "connect to" for
 // a shared machine link (?peer=<id>.<n>[&relay=...]).
 import {
   identity, createIdentity, restoreIdentity, machines, addMachine, removeMachine, peers, disallow, block, forget,
-  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES
+  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES,
+  disks, addDisk, removeDisk, renameDisk, attachDisk
 } from './identity.js'
+import { usage, cloneDisk, exportDisk, importDisk } from './disks.js'
 
 const app = document.getElementById('app')
 const errorEl = document.getElementById('error')
@@ -120,17 +123,31 @@ async function connectSection (me, list) {
     )]
 }
 
-async function machinesSection (me, list) {
+const SIZES = ['256M', '512M', '1G', '2G', '4G']
+const mib = n => n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(n % (1 << 30) ? 1 : 0)}G` : `${Math.round(n / (1 << 20))}M`
+
+async function machinesSection (me, list, allDisks) {
   const live = await running()
   const asleep = await suspendedMachines()
+  const byId = new Map(allDisks.map(d => [d.id, d]))
+  const free = allDisks.filter(d => !list.some(m => m.disk === d.id))
   const rows = await Promise.all(list.map(async m => {
     const on = live.has(m.n)
+    const attached = m.disk ? byId.get(m.disk) : null
+    // a stopped machine can change its disk; a running or suspended one can't
+    const diskCell = on || asleep.has(m.n)
+      ? (attached ? attached.name : h('span.dim', {}, 'none'))
+      : h('select', {
+        onchange: run(async e => { await attachDisk(m.n, e.target.value || null); await render() })
+      }, h('option', { value: '' }, 'no disk'),
+      ...(attached ? [h('option', { value: attached.id, selected: true }, attached.name)] : []),
+      ...free.map(d => h('option', { value: d.id }, `${d.name} (${mib(d.size)})`)))
     return h('tr', {},
       h('td', {}, String(m.n)),
       h('td', {}, m.name),
       h('td.ip', {}, me ? await addressOf(me.id, m.n) : '-'),
       h('td', {}, `${m.mem} MiB`),
-      h('td', {}, m.disk ?? h('span.dim', {}, 'none')),
+      h('td', {}, diskCell),
       h('td', {}, on ? h('span.ok', {}, 'running') : asleep.has(m.n) ? h('span.warn', {}, 'suspended') : h('span.dim', {}, 'stopped')),
       h('td', {},
         h('button', { disabled: on || !me, onclick: () => openMachine(m.n) }, asleep.has(m.n) && !on ? 'resume' : 'open'),
@@ -148,7 +165,7 @@ async function machinesSection (me, list) {
         h('button.danger', {
           disabled: on,
           onclick: run(async () => {
-            if (!confirm(`Delete ${m.name}${m.disk ? ' and its disk' : ''}?`)) return
+            if (!confirm(`Delete ${m.name}?${attached ? ` Its disk, ${attached.name}, is kept (under disks).` : ''}`)) return
             await removeMachine(m.n)
             await render()
           })
@@ -156,7 +173,9 @@ async function machinesSection (me, list) {
   }))
   const name = h('input', { placeholder: 'name', size: 14 })
   const mem = h('select', {}, [32, 64, 128, 256, 512, 1024].map(v => h('option', { value: v, selected: v === 64 }, `${v} MiB`)))
-  const disk = h('select', {}, [['', 'no disk'], ['256M', '256M disk'], ['512M', '512M disk'], ['1G', '1G disk']].map(([v, t]) => h('option', { value: v }, t)))
+  const disk = h('select', {}, h('option', { value: '' }, 'no disk'),
+    ...SIZES.map(v => h('option', { value: v }, `new ${v} disk`)),
+    ...free.map(d => h('option', { value: d.id }, `${d.name} (${mib(d.size)})`)))
   const add = h('button', {
     onclick: run(async () => {
       await addMachine({ name: name.value.trim(), mem: Number(mem.value), disk: disk.value || null })
@@ -168,6 +187,54 @@ async function machinesSection (me, list) {
       ? h('table', {}, h('tr', {}, ['#', 'name', 'address', 'memory', 'disk', '', ''].map(t => h('th', {}, t))), rows)
       : h('p.dim', {}, 'no machines yet'),
     h('p', {}, name, mem, disk, add, h('span.dim', {}, ' a disk lives in this browser (IndexedDB) and survives restarts'))]
+}
+
+async function disksSection (list, allDisks) {
+  const owners = new Map(list.filter(m => m.disk).map(m => [m.disk, m]))
+  const rows = await Promise.all(allDisks.map(async d => {
+    const owner = owners.get(d.id)
+    const used = await usage(d).catch(() => 0)
+    return h('tr', {},
+      h('td', {}, h('input', { value: d.name, size: 16, onchange: run(async e => { await renameDisk(d.id, e.target.value.trim() || d.name); await render() }) })),
+      h('td', {}, mib(d.size)),
+      h('td.dim', {}, `${mib(used)} written`),
+      h('td', {}, owner ? owner.name : h('span.dim', {}, 'free')),
+      h('td', {},
+        h('button', { title: 'a new disk with the same contents', onclick: run(async () => { status('cloning…'); await cloneDisk(d); await render() }) }, 'clone'),
+        h('button', { title: 'the raw disk image, gzipped (gunzip: an ext4 image)', onclick: run(() => downloadDisk(d)) }, 'download'),
+        h('button.danger', {
+          disabled: !!owner,
+          onclick: run(async () => { if (confirm(`Delete the disk ${d.name} and everything on it?`)) { await removeDisk(d.id); await render() } })
+        }, 'delete')))
+  }))
+  const name = h('input', { placeholder: 'name', size: 14 })
+  const size = h('select', {}, SIZES.map(v => h('option', { value: v, selected: v === '1G' }, v)))
+  const file = h('input', { type: 'file', accept: '.img,.gz,.raw,application/gzip' })
+  return [h('h2', {}, 'disks'),
+    allDisks.length
+      ? h('table', {}, h('tr', {}, ['name', 'size', 'stored', 'machine', ''].map(t => h('th', {}, t))), rows)
+      : h('p.dim', {}, 'no disks yet'),
+    h('p', {}, name, size, h('button', { onclick: run(async () => { await addDisk({ name: name.value.trim(), size: size.value }); await render() }) }, 'new disk'),
+      h('span.dim', {}, ' formatted (ext2) by the first machine that boots with it')),
+    h('p', {}, h('span.dim', {}, 'upload a disk image (.img, or .img.gz): '), file,
+      h('button', { onclick: run(async () => { if (!file.files[0]) throw new Error('choose an image file first'); await uploadDisk(file.files[0]); await render() }) }, 'upload'))]
+}
+
+const status = msg => { errorEl.textContent = ''; app.querySelector('.busy')?.remove(); app.prepend(h('p.busy.warn', {}, msg)) }
+async function downloadDisk (d) {
+  status(`compressing ${d.name}…`)
+  const blob = await new Response(exportDisk(d).pipeThrough(new CompressionStream('gzip'))).blob()
+  const a = h('a', { href: URL.createObjectURL(blob), download: `${d.name.replace(/[^\w.-]+/g, '-')}.img.gz` })
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000)
+  status(`${d.name}: ${mib(d.size)} disk, ${(blob.size / 1048576).toFixed(1)} MiB compressed`)
+}
+async function uploadDisk (f) {
+  status(`reading ${f.name}…`)
+  const gz = /\.gz$/i.test(f.name)
+  const stream = gz ? f.stream().pipeThrough(new DecompressionStream('gzip')) : f.stream()
+  const d = await importDisk(stream, f.name.replace(/(\.img)?(\.gz)?$/i, ''))
+  status(`${d.name}: a ${mib(d.size)} disk`)
 }
 
 async function peersSection (list) {
@@ -227,10 +294,12 @@ async function render () {
   try {
     const me = await identity()
     const list = await machines()
+    const allDisks = await disks()
     const sections = [
       ...await identitySection(me),
       ...await connectSection(me, list),
-      ...await machinesSection(me, list),
+      ...await machinesSection(me, list, allDisks),
+      ...await disksSection(list, allDisks),
       ...await peersSection(await peers()),
       ...await relaySection(),
       h('h2', {}, 'about'),

@@ -29,7 +29,9 @@ allow / block / ignore prompt. Then, in the guests: `ip addr`, `ping <the other 
   and answers with its own signed key. The two pages then set up WebRTC (signaling through the relay) and WireGuard
   (sanstun, compiled to wasm) over an unreliable data channel. Each side pins the other's key from the signed
   messages, so the relay can only drop messages, not get in the middle.
-- **Machines**: memory and an optional disk (kept in IndexedDB) per machine; one tab per machine.
+- **Machines and disks**: memory and an optional disk per machine; one tab per machine. Disks are their own objects
+  (kept in IndexedDB): attach one to a stopped machine, clone it, download it as a gzipped raw image (an ext4 image
+  after `gunzip`; a sparse disk compresses to almost nothing), or upload one.
 
 ## Run your own
 
@@ -84,6 +86,8 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 - `serve-test.js`: what serve.js serves and refuses (keys, dot-paths), gzip, ETags, cache headers.
 - `p2p-test.js`: identities and backups, knocks, WireGuard and routing between pages (worker threads, IndexedDB and
   WebRTC faked), a relay that starts late.
+- `disks-test.js`: disks as their own objects: old machines converted, attach/detach rules, clone, export as a raw
+  image (gzip), import.
 - `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js under Node (JSPI) with stand-ins for the
   page: boot, leave state, suspend, resume in a second page, check the state (and with `--disk`, the disk).
 - `exit-test.js` (`npm run test:exit`): a guest pings 8.8.8.8 through a real exit, the relay's (`--exit`) and a standalone
@@ -97,9 +101,12 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 | `index.html`, `home.js` | landing page: identity, machines, allowed peers, relay |
 | `machine.html`, `machine.js` | one machine: the kernel's host (WASI, JSPI task switching, console, disk, network) |
 | `net-p2p.js` | the network: relay, knocks, WebRTC, WireGuard, ARP and routing for the guest |
-| `identity.js` | identity, backup, addresses, machines, allow-list, settings (IndexedDB) |
+| `identity.js` | identity, backup, addresses, machines, disks (records), allow-list, settings (IndexedDB) |
+| `disks.js` | what's on a disk: usage, clone, export as a raw image, import |
 | `sanstun.js`, `sanstun.wasm` | WireGuard (sanstun) in wasm |
-| `kernel.wasm`, `initrd.cpio` | the kernel and the initramfs (joos init + busybox) |
+| `kernel.wasm`, `initrd.cpio` | the kernel and the initramfs (joos init + busybox): see [GUEST.md](GUEST.md), also for a full Alpine |
+| `GUEST.md` | what a machine boots, and step by step to a full Alpine that is there after every restart |
+| `cpio.js` | reads and writes cpio (newc) archives (node or lo) |
 | `relay.js` | the relay |
 | `serve.js` | a static file server for development (gzip, ETags, optional TLS) |
 | `exit.js` | an exit: a mesh peer that routes machines onto its network (TUN + NAT; `relay.js --exit` or on its own; optional) |

@@ -8,7 +8,8 @@
 // The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes), attach ({ input (string),
 // resize (cols, rows) }) } before loading this module); the window size becomes the kernel's console size
 // (wasm_driver_console_size: rows << 16 | cols; the foreground process gets SIGWINCH).
-import { identity, machine as machineRecord, relayUrl, setting, parseAddr, diskDb, snapshotDb, MACHINES, short } from './identity.js'
+import { identity, machine as machineRecord, disk as diskRecord, relayUrl, setting, parseAddr, snapshotDb, MACHINES, short } from './identity.js'
+import { openDisk } from './disks.js'
 
 const ext = globalThis.unkernelConsole
 const statusEl = document.getElementById('status')
@@ -119,27 +120,20 @@ const netReady = (async () => {
   return c
 })()
 
-// ---- disk: the machine's disk size (landing page), kept in IndexedDB ----
+// ---- disk: the disk attached to this machine (landing page), kept in IndexedDB ----
 // One kwblk disk (wda, mounted on /root by joos init; joos_disk_format=1 formats a blank one on first boot), in the
-// database diskDb(N): store `chunks` (64 KiB chunks keyed by index; a missing chunk reads as zeros, an all-zero one
-// is deleted), store `meta` ({ size, created }). The size is fixed when the disk is made.
+// disk's own database (disks.js): store `chunks` (64 KiB chunks keyed by index; a missing chunk reads as zeros, an
+// all-zero one is deleted), store `meta` ({ size, created }). The size is fixed when the disk is made.
 const CHUNK = 65536
 let disk = null // { db, size, cache: Map<index, Uint8Array>, dirty: Set<index>, stats }
-const parseSize = s => { const m = /^(\d+)([KMG]?)$/i.exec(s ?? ''); return m ? Number(m[1]) * { '': 1, K: 1024, M: 1 << 20, G: 1 << 30 }[m[2].toUpperCase()] : NaN }
 const idb = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error) })
 const txDone = t => new Promise((resolve, reject) => { t.oncomplete = () => resolve(); t.onerror = t.onabort = () => reject(t.error) })
-const diskReady = machine.disk && (async () => {
-  const open = indexedDB.open(diskDb(N), 1)
-  open.onupgradeneeded = () => { open.result.createObjectStore('chunks'); open.result.createObjectStore('meta') }
-  const db = await idb(open)
-  let meta = await idb(db.transaction('meta').objectStore('meta').get('disk'))
-  if (!meta) {
-    const size = parseSize(machine.disk)
-    if (!(size >= 1 << 20) || size % CHUNK) throw new Error(`disk size ${machine.disk}: at least 1M, a multiple of 64K (e.g. 1G)`)
-    meta = { size, created: new Date().toISOString() }
-    const t = db.transaction('meta', 'readwrite'); t.objectStore('meta').put(meta, 'disk'); await txDone(t)
-  }
-  disk = { db, size: meta.size, created: meta.created, cache: new Map(), dirty: new Set(), timer: null,
+const diskRec = machine.disk ? await diskRecord(machine.disk) : null
+if (machine.disk && !diskRec) mark(`disk: the attached disk (${machine.disk}) is gone: booting without one`)
+const diskReady = diskRec && (async () => {
+  const db = await openDisk(diskRec)
+  const meta = await idb(db.transaction('meta').objectStore('meta').get('disk'))
+  disk = { db, name: diskRec.name, size: meta.size, created: meta.created, cache: new Map(), dirty: new Set(), timer: null,
     stats: { reads: 0, writes: 0, flushes: 0, loaded: 0, stored: 0 } }
   return disk
 })()
@@ -210,7 +204,7 @@ if (net) {
 }
 if (diskReady) {
   try { await diskReady } catch (e) { fail(e.message) }
-  mark(`disk: ${(disk.size / 1048576).toFixed(0)} MiB in IndexedDB (made ${disk.created})`)
+  mark(`disk: ${disk.name}, ${(disk.size / 1048576).toFixed(0)} MiB in IndexedDB (made ${disk.created})`)
   CMDLINE = appendArg(CMDLINE, 'joos_disk=wda joos_disk_format=1')
 }
 

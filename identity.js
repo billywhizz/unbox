@@ -12,8 +12,9 @@
 // 10.0.0.0/8, a /28 per identity (20 bits of SHA-256(raw public key), never 0, never the last /28), machine n at
 // offset n. 10.0.0.1 (prefix 0) is the made-up gateway every guest routes through.
 //
-// Stores: "identity" (key "self"), "machines" ({ n, name, mem, disk, created }), "peers" ({ id, name, machines: [n]
-// they may connect to, blocked, since }), "settings" (key -> value: "relay").
+// Stores: "identity" (key "self"), "machines" ({ n, name, mem, disk: a disk id or null, created }), "disks" ({ id, name,
+// size (bytes), db (its database: chunks + meta, disks.js), created }), "peers" ({ id, name, machines: [n] they may
+// connect to, blocked, since }), "settings" (key -> value: "relay", "exit", "relayExit").
 
 export const GATEWAY = '10.0.0.1'
 export const MACHINES = 16
@@ -35,14 +36,15 @@ const req = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(
 let dbp = null
 function db () {
   if (!dbp) {
-    // version 2 added machines and settings (version 1 had identity and peers): create whatever is missing
-    const open = indexedDB.open('unbox', 2)
+    // version 2 added machines and settings, 3 disks (version 1 had identity and peers): create whatever is missing
+    const open = indexedDB.open('unbox', 3)
     open.onupgradeneeded = () => {
       const d = open.result, have = d.objectStoreNames
       if (!have.contains('identity')) d.createObjectStore('identity')
       if (!have.contains('machines')) d.createObjectStore('machines', { keyPath: 'n' })
       if (!have.contains('peers')) d.createObjectStore('peers', { keyPath: 'id' })
       if (!have.contains('settings')) d.createObjectStore('settings')
+      if (!have.contains('disks')) d.createObjectStore('disks', { keyPath: 'id' })
     }
     dbp = req(open)
   }
@@ -140,25 +142,96 @@ export async function addressOf (id, n) {
 }
 
 // ---- machines ----
-export const machines = async () => (await all('machines')).sort((a, b) => a.n - b.n)
-export async function machine (n) { return (await req((await store('machines')).get(n))) ?? null }
-// Adds a machine at the lowest free number: { name, mem (MiB), disk (null or a size like "512M") }.
+// Machines made before disks were their own (until 2026-12-02) have disk = a size ("512M") and the disk in database
+// unbox-disk-<n>: they get a disk record for that database, once.
+let migrated = null
+const migrate = () => migrated ??= (async () => {
+  for (const m of await all('machines')) {
+    if (typeof m.disk !== 'string' || !/^\d+[KMG]?$/i.test(m.disk)) continue
+    const d = { id: newId(), name: `${m.name} disk`, size: parseSize(m.disk), db: `unbox-disk-${m.n}`, created: m.created }
+    await req((await store('disks', 'readwrite')).put(d))
+    m.disk = d.id
+    await req((await store('machines', 'readwrite')).put(m))
+  }
+})()
+export const machines = async () => { await migrate(); return (await all('machines')).sort((a, b) => a.n - b.n) }
+export async function machine (n) { await migrate(); return (await req((await store('machines')).get(n))) ?? null }
+// Adds a machine at the lowest free number: { name, mem (MiB), disk: null, a size ("512M": a new disk) or a free
+// disk's id }.
 export async function addMachine ({ name, mem = 64, disk = null }) {
   const used = new Set((await machines()).map(m => m.n))
   let n = 0
   while (used.has(n)) n++
   if (n >= MACHINES) throw new Error(`at most ${MACHINES} machines`)
-  const m = { n, name: name || `machine ${n}`, mem, disk, created: new Date().toISOString() }
+  name = name || `machine ${n}`
+  let diskId = null
+  if (disk && /^\d+[KMG]?$/i.test(disk)) diskId = (await addDisk({ name: `${name} disk`, size: disk })).id
+  else if (disk) { await freeDisk(disk); diskId = disk }
+  const m = { n, name, mem, disk: diskId, created: new Date().toISOString() }
   await req((await store('machines', 'readwrite')).add(m))
   return m
 }
-// Removes a machine, its disk and its suspended state.
+// Removes a machine and its suspended state; its disk stays (in the disks list).
 export async function removeMachine (n) {
   await req((await store('machines', 'readwrite')).delete(n))
-  await req(indexedDB.deleteDatabase(diskDb(n)))
   await req(indexedDB.deleteDatabase(snapshotDb(n)))
 }
-export const diskDb = n => `unbox-disk-${n}`
+// Attaches a disk (an id, or null for none) to a stopped machine. A suspended machine keeps its disk: its snapshot
+// is of that disk.
+export async function attachDisk (n, id) {
+  const m = await machine(n)
+  if (!m) throw new Error(`no machine ${n}`)
+  if ((await suspendedMachines()).has(n)) throw new Error(`${m.name} is suspended: resume it and stop it before changing its disk`)
+  if (id) await freeDisk(id)
+  m.disk = id || null
+  await req((await store('machines', 'readwrite')).put(m))
+}
+
+// ---- disks (records; their contents: disks.js) ----
+const newId = () => [...crypto.getRandomValues(new Uint8Array(4))].map(b => b.toString(16).padStart(2, '0')).join('')
+export const parseSize = s => {
+  if (typeof s === 'number') return s
+  const m = /^(\d+)([KMG]?)$/i.exec(s ?? '')
+  return m ? Number(m[1]) * { '': 1, K: 1024, M: 1 << 20, G: 1 << 30 }[m[2].toUpperCase()] : NaN
+}
+export const DISK_CHUNK = 65536
+export const disks = async () => { await migrate(); return (await all('disks')).sort((a, b) => a.created < b.created ? -1 : 1) }
+export async function disk (id) { await migrate(); return (await req((await store('disks')).get(id))) ?? null }
+// A new, empty disk: { name, size: bytes or "512M" } (at least 1M, a multiple of 64K).
+export async function addDisk ({ name, size, db = null }) {
+  const bytes = parseSize(size)
+  if (!(bytes >= 1 << 20) || bytes % DISK_CHUNK) throw new Error(`disk size ${size}: at least 1M, a multiple of 64K`)
+  const id = newId()
+  const d = { id, name: name || `disk ${id}`, size: bytes, db: db ?? `unbox-disk-${id}`, created: new Date().toISOString() }
+  await req((await store('disks', 'readwrite')).add(d))
+  return d
+}
+export async function renameDisk (id, name) {
+  const d = await disk(id)
+  if (!d) throw new Error(`no disk ${id}`)
+  d.name = name
+  await req((await store('disks', 'readwrite')).put(d))
+}
+// (disks.js importDisk: the size is known only at the end of the image)
+export async function setDiskSize (id, size) {
+  const d = await disk(id)
+  d.size = size
+  await req((await store('disks', 'readwrite')).put(d))
+}
+// The machine a disk is attached to, or null.
+export async function diskOwner (id) { return (await machines()).find(m => m.disk === id) ?? null }
+async function freeDisk (id) {
+  if (!await disk(id)) throw new Error(`no disk ${id}`)
+  const owner = await diskOwner(id)
+  if (owner) throw new Error(`that disk is attached to ${owner.name}`)
+}
+// Deletes a disk that no machine has.
+export async function removeDisk (id) {
+  await freeDisk(id)
+  const d = await disk(id)
+  await req((await store('disks', 'readwrite')).delete(id))
+  await req(indexedDB.deleteDatabase(d.db))
+}
 // A suspended machine's state (machine.js "suspend / resume"): its own database, so it goes with one delete.
 export const snapshotDb = n => `unbox-snapshot-${n}`
 // The numbers of the machines that are suspended (they have a snapshot database).
