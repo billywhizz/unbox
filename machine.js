@@ -8,7 +8,7 @@
 // The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes), attach ({ input (string),
 // resize (cols, rows) }) } before loading this module); the window size becomes the kernel's console size
 // (wasm_driver_console_size: rows << 16 | cols; the foreground process gets SIGWINCH).
-import { identity, machine as machineRecord, relayUrl, setting, parseAddr, diskDb, MACHINES, short } from './identity.js'
+import { identity, machine as machineRecord, relayUrl, setting, parseAddr, diskDb, snapshotDb, MACHINES, short } from './identity.js'
 
 const ext = globalThis.unkernelConsole
 const statusEl = document.getElementById('status')
@@ -49,8 +49,9 @@ const machine = Number.isInteger(N) && N >= 0 && N < MACHINES ? await machineRec
 if (!machine) { home(); throw new Error(`no machine ${N}`) }
 document.title = `${machine.name} - unbox`
 // One tab per machine: a Web Lock held until the tab goes away (the landing page lists the held ones as running).
+let releaseLock = () => {} // a suspended machine lets go, so another tab can resume it
 const mine = await new Promise(resolve => navigator.locks.request(`unbox-machine-${N}`, { ifAvailable: true },
-  lock => { resolve(!!lock); return lock ? new Promise(() => {}) : undefined }))
+  lock => { resolve(!!lock); return lock ? new Promise(r => { releaseLock = r }) : undefined }))
 if (!mine) fail(`${machine.name} is already running in another tab`)
 
 const MEM_MIB = machine.mem
@@ -263,7 +264,8 @@ const args = ['vmlinux', CMDLINE].map(a => encoder.encode(`${a}\0`))
 const fds = new Map([[0, { type: 'stdin' }], [1, { type: 'stdout' }], [2, { type: 'stderr' }],
   [3, { type: 'dir', name: encoder.encode('/'), files: new Map([['initrd', initrd]]) }]])
 let stderrText = ''
-const monoNs = () => Math.round((performance.now() - t0) * 1e6)
+let monoOffset = 0 // a resumed machine's monotonic clock continues from the snapshot
+const monoNs = () => Math.round((performance.now() - t0) * 1e6) + monoOffset
 const clockNs = id => id === 0 ? Date.now() * 1e6 : monoNs()
 function * iovecs (iovs, n) { for (let i = 0; i < n; i++) yield [dv.getUint32(iovs + 8 * i, true), dv.getUint32(iovs + 8 * i + 4, true)] }
 const never = () => new Promise(() => {})
@@ -434,7 +436,7 @@ const unkernel = {
     }
     return parked
   }),
-  wasm_snapshot_point: () => 0,
+  wasm_snapshot_point: (result, blocker, freeMap, freeBits) => snapshotPoint(result, Number(blocker), Number(freeMap), Number(freeBits)),
   wasm_dump_stacktrace (buf) { u8[Number(buf)] = 0 },
   wasm_driver_console_size: () => consoleSize,
   kw_host_jit_caps: () => 0,
@@ -529,6 +531,7 @@ const diskImports = {
     return 0
   },
   wasm_driver_block_submit (req) {
+    if (suspended) return 1 // after the snapshot point nothing reaches the disk: the request never completes
     req = Number(req)
     if (dv.getUint32(req, true) !== 0) return -ENXIO
     const r = diskRequest(req)
@@ -576,12 +579,120 @@ for (const { mod, field, type } of importList) {
 const missing = importList.filter(i => !(i.mod === 'env' || (i.mod === 'unkernel' ? i.field in unkernel : i.field in wasi)))
 if (missing.length) fail(`unresolved imports: ${missing.map(i => `${i.mod}.${i.field}`).join(', ')}`)
 
+// ---- suspend / resume (unkernel's parking; the lo host's version: runtime/unkernel.js in repos/joos) ----
+// Suspend: wait for the disk's queue, raise IRQ 8; the kernel parks every task (all their state is in guest memory)
+// and calls wasm_snapshot_point with a bitmap of free pages. There the non-free, non-zero pages are copied in runs,
+// and the guest is frozen: every later wait never returns and disk requests never complete, so the disk stays as
+// the snapshot saw it. Then the disk's dirty chunks and the snapshot (database snapshotDb(N): { header, runs }) are
+// saved and the machine's lock let go. Resume (opening a suspended machine): instantiate, zero the memory, copy the
+// runs in, clear the IRQ word, continue the monotonic clock, enter kw_resume (every task restarts on a fresh stack;
+// the kernel steps the realtime clock and reseeds its RNG). The snapshot is deleted once resumed.
+const IRQ_SNAPSHOT = 8
+let snapshotPending = false, suspended = false
+const openSnapshots = () => {
+  const r = indexedDB.open(snapshotDb(N), 1)
+  r.onupgradeneeded = () => r.result.createObjectStore('state')
+  return idb(r)
+}
+const kernelBanner = () => { const p = Number(ex.linux_banner.value); const b = u8.subarray(p, p + 256); const z = b.indexOf(0); return decoder.decode(b.subarray(0, z < 0 ? 256 : z)) }
+async function loadSnapshot () {
+  const names = (await indexedDB.databases?.()) ?? []
+  if (!names.some(d => d.name === snapshotDb(N))) return null
+  const db = await openSnapshots()
+  const s = await idb(db.transaction('state').objectStore('state').get('snapshot'))
+  db.close()
+  return s ?? null
+}
+async function forgetSnapshot () { await idb(indexedDB.deleteDatabase(snapshotDb(N))) }
+
+async function suspend () {
+  if (exited || snapshotPending) return
+  mark('suspend: waiting for disk requests in flight')
+  while (blockPending) await blockQueue
+  snapshotPending = true
+  raise(IRQ_SNAPSHOT)
+  wake()
+  mark('suspend: parking the guest')
+}
+
+function snapshotPoint (result, blocker, freeMap, freeBits) {
+  if (!snapshotPending) return -16 // EBUSY: nobody asked
+  snapshotPending = false
+  if (result) {
+    const b = u8.subarray(blocker, blocker + 64), z = b.indexOf(0)
+    mark(`suspend failed: errno ${-result}, ${decoder.decode(b.subarray(0, z < 0 ? 64 : z))} did not park; the machine runs on`)
+    suspendButton.disabled = false
+    return 0
+  }
+  const size = memory.buffer.byteLength, pages = Math.floor(size / 4096), bits = Math.min(freeBits, pages)
+  const words = new Uint32Array(memory.buffer, 0, Math.floor(size / 4))
+  const zeroPage = p => { for (let i = p * 1024, e = i + 1024; i < e; i++) if (words[i] !== 0) return false; return true }
+  const runs = []
+  let run = -1, bytes = 0, free = 0, zero = 0
+  const flush = end => { if (run < 0) return; runs.push({ page: run, data: u8.slice(run * 4096, end * 4096).buffer }); bytes += (end - run) * 4096; run = -1 }
+  for (let p = 0; p < pages; p++) {
+    if (p < bits && freeMap && (u8[freeMap + (p >> 3)] & (1 << (p & 7)))) { free++; flush(p) }
+    else if (zeroPage(p)) { zero++; flush(p) }
+    else if (run < 0) run = p
+  }
+  flush(pages)
+  const header = { version: 1, banner: kernelBanner(), memoryBytes: size, monotonicNs: monoNs(), saved: new Date().toISOString() }
+  suspended = true
+  exited = true // the guest stops at its next wait
+  const mib = n => (n / 1048576).toFixed(1)
+  mark(`suspend: ${mib(bytes)} of ${mib(size)} MiB copied (${mib(free * 4096)} free, ${mib(zero * 4096)} zero), saving`)
+  ;(async () => {
+    if (disk) await diskPersist(true)
+    const db = await openSnapshots()
+    const t = db.transaction('state', 'readwrite', { durability: 'strict' })
+    t.objectStore('state').put({ header, runs }, 'snapshot')
+    await txDone(t)
+    db.close()
+    net?.close()
+    releaseLock()
+    mark(`suspended (${header.saved}). Reload this tab, or open the machine from the landing page, to resume.`)
+  })().catch(e => mark(`suspend: saving failed: ${e}; the machine is stopped, its disk as it was`))
+  return 0
+}
+
+// Called after instantiate with a saved snapshot; false: boot instead (the reason marked).
+function restoreSnapshot ({ header, runs }) {
+  if (header.version !== 1 || header.memoryBytes !== memory.buffer.byteLength) {
+    mark(`resume: the snapshot is for ${header.memoryBytes / 1048576} MiB, this machine has ${MEM_MIB}: booting instead (snapshot discarded)`)
+    forgetSnapshot()
+    return false
+  }
+  if (header.banner !== kernelBanner()) {
+    mark(`resume: the snapshot was taken with another kernel build: booting instead (snapshot discarded)\n  ${header.banner.trim()}`)
+    forgetSnapshot()
+    return false
+  }
+  u8.fill(0) // instantiation wrote the kernel's data segments: the snapshot's zero and free pages must read as zero
+  let bytes = 0
+  for (const r of runs) { u8.set(new Uint8Array(r.data), r.page * 4096); bytes += r.data.byteLength }
+  dv.setUint32(irqAddr, 0, true) // requests raised before the snapshot are gone
+  monoOffset = header.monotonicNs - monoNs()
+  mark(`resume: ${(bytes / 1048576).toFixed(1)} MiB copied in; press a key in the terminal`)
+  return true
+}
+
 // ---- boot ----
 
+const saved = await loadSnapshot().catch(e => { mark(`resume: could not read the snapshot (${e}): booting`); return null })
 const instance = await WebAssembly.instantiate(module, { env: { memory }, unkernel, wasi_snapshot_preview1: wasi })
-mark(`instantiated (${MEM_MIB} MiB, cmdline "${CMDLINE}")`)
 const ex = instance.exports
 irqAddr = Number(ex.wasm_host_irqs.value)
 retFromFork = WebAssembly.promising(ex.ret_from_fork)
-mark('_start')
-WebAssembly.promising(ex._start)().then(() => finish(255, '_start returned'), onTrap)
+const resumed = saved && restoreSnapshot(saved)
+if (resumed) {
+  mark(`instantiated (${MEM_MIB} MiB), resuming the snapshot of ${saved.header.saved}`)
+  WebAssembly.promising(ex.kw_resume)().then(() => finish(255, 'kw_resume returned'), onTrap)
+  forgetSnapshot().catch(e => mark(`suspend: could not delete the used snapshot: ${e}`)) // the disk moves on from here
+} else {
+  mark(`instantiated (${MEM_MIB} MiB, cmdline "${CMDLINE}")`)
+  mark('_start')
+  WebAssembly.promising(ex._start)().then(() => finish(255, '_start returned'), onTrap)
+}
+const suspendButton = document.getElementById('suspend')
+suspendButton.hidden = false
+suspendButton.onclick = () => { suspendButton.disabled = true; suspend().catch(e => { mark(`suspend: ${e}`); suspendButton.disabled = false }) }

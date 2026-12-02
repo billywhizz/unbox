@@ -12,7 +12,8 @@
 //
 // Only the identities allowed (or anyone, with allow-any) get a session. What it does to the host (undone at exit;
 // the TUN goes away by itself): a TUN device with the exit's own 10.x address and so a route for 10.0.0.0/8,
-// net.ipv4.ip_forward = 1, and an nftables table `ip unbox` masquerading what comes in from the TUN. Needs `ip` and
+// net.ipv4.ip_forward = 1, and an nftables table `ip unbox_<tun>` masquerading what comes in from the TUN. One exit
+// per host (it refuses to start if another device has the 10.0.0.0/8 route). Needs `ip` and
 // `nft` (and `npm install` once, for node-datachannel). No limits on where machines may go yet.
 import { readFileSync, writeFileSync, existsSync, read, writeSync, chmodSync } from 'node:fs'
 import { generateKeyPairSync, createPrivateKey, createPublicKey, sign } from 'node:crypto'
@@ -63,13 +64,18 @@ export async function startExit ({ relay, allow = [], allowAny = false, key = 'e
 
   const ip = await addressOf(me.id, 0)
   const sh = (cmd, args, input) => execFileSync(cmd, args, { input, stdio: ['pipe', 'pipe', 'pipe'] }).toString()
-  const removeNat = () => { try { sh('nft', ['delete', 'table', 'ip', 'unbox']) } catch {} }
+  // one exit per host: the mesh's addresses (10.0.0.0/8) can only be routed to one TUN
+  const taken = sh('ip', ['route']).split('\n').find(l => l.startsWith('10.0.0.0/8 ') && !l.includes(` dev ${tun} `))
+  if (taken) throw new Error(`another exit is running on this host (${taken.trim()}): one exit per host`)
+  // the NAT table is this exit's own (named after its TUN), so stopping one exit never touches another's
+  const table = `unbox_${tun.replace(/[^A-Za-z0-9_]/g, '_')}`
+  const removeNat = () => { try { sh('nft', ['delete', 'table', 'ip', table]) } catch {} }
   try {
     sh('ip', ['addr', 'add', `${ip}/8`, 'dev', tun])
     sh('ip', ['link', 'set', tun, 'up'])
     writeFileSync('/proc/sys/net/ipv4/ip_forward', '1')
     removeNat()
-    sh('nft', ['-f', '-'], `table ip unbox {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n    iifname "${tun}" masquerade\n  }\n}\n`)
+    sh('nft', ['-f', '-'], `table ip ${table} {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n    iifname "${tun}" masquerade\n  }\n}\n`)
   } catch (e) { throw new Error(`setting up ${tun}: ${e.stderr?.toString().trim() || e.message}`) }
   // On the way out: the NAT table, then straight out with _exit(). process.exit() runs the native libraries' exit
   // handlers, and node-datachannel's can hang there (its threads), with the event loop stopped, so no timer helps.
@@ -99,7 +105,7 @@ export async function startExit ({ relay, allow = [], allowAny = false, key = 'e
     pump()
   })
   pump()
-  log(`exit ${net.addr} (${ip}) on ${tun}, NAT via nftables table ip unbox; ${allowAny ? 'anyone may use it' : `allowed: ${[...allowed].map(id => short(id)).join(', ')}`}`)
+  log(`exit ${net.addr} (${ip}) on ${tun}, NAT via nftables table ip ${table}; ${allowAny ? 'anyone may use it' : `allowed: ${[...allowed].map(id => short(id)).join(', ')}`}`)
   return { addr: net.addr, ip, net, close () { net.close(); removeNat() } }
 }
 

@@ -152,12 +152,20 @@ export async function addMachine ({ name, mem = 64, disk = null }) {
   await req((await store('machines', 'readwrite')).add(m))
   return m
 }
-// Removes a machine and its disk.
+// Removes a machine, its disk and its suspended state.
 export async function removeMachine (n) {
   await req((await store('machines', 'readwrite')).delete(n))
   await req(indexedDB.deleteDatabase(diskDb(n)))
+  await req(indexedDB.deleteDatabase(snapshotDb(n)))
 }
 export const diskDb = n => `unbox-disk-${n}`
+// A suspended machine's state (machine.js "suspend / resume"): its own database, so it goes with one delete.
+export const snapshotDb = n => `unbox-snapshot-${n}`
+// The numbers of the machines that are suspended (they have a snapshot database).
+export async function suspendedMachines () {
+  const names = (await indexedDB.databases?.()) ?? []
+  return new Set(names.map(d => /^unbox-snapshot-(\d+)$/.exec(d.name)?.[1]).filter(Boolean).map(Number))
+}
 
 // ---- allow-list ----
 export const peers = () => all('peers')

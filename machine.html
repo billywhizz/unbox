@@ -72,12 +72,26 @@ html, body {
   font: 11px/1.5 ui-monospace, monospace;
 }
 #connect-to:focus { outline: 1px solid #66d9ef; }
+#suspend {
+  position: absolute;
+  top: 10px;
+  right: 362px;
+  z-index: 5;
+  background-color: #3e3d32;
+  color: #fd971f;
+  border: 1px solid #75715e;
+  padding: 1px 8px;
+  font: 11px/1.5 ui-monospace, monospace;
+  cursor: pointer;
+}
+#suspend:disabled { color: #75715e; cursor: default; }
 </style>
 </head>
 <body>
 <div id="terminal"></div>
 <pre id="status"></pre>
 <input id="connect-to" hidden placeholder="connect to: paste a machine link, Enter" spellcheck="false">
+<button id="suspend" hidden title="save this machine's state and stop it; opening it again resumes it">suspend</button>
 <script>
 const term = new Terminal({
   fontFamily: 'monospace',

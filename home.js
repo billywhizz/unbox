@@ -3,7 +3,7 @@
 // a shared machine link (?peer=<id>.<n>[&relay=...]).
 import {
   identity, createIdentity, restoreIdentity, machines, addMachine, removeMachine, peers, disallow, block, forget,
-  renamePeer, setting, setSetting, addressOf, parseAddr, short, DEFAULT_RELAY, MACHINES
+  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES
 } from './identity.js'
 
 const app = document.getElementById('app')
@@ -122,6 +122,7 @@ async function connectSection (me, list) {
 
 async function machinesSection (me, list) {
   const live = await running()
+  const asleep = await suspendedMachines()
   const rows = await Promise.all(list.map(async m => {
     const on = live.has(m.n)
     return h('tr', {},
@@ -130,9 +131,9 @@ async function machinesSection (me, list) {
       h('td.ip', {}, me ? await addressOf(me.id, m.n) : '-'),
       h('td', {}, `${m.mem} MiB`),
       h('td', {}, m.disk ?? h('span.dim', {}, 'none')),
-      h('td', {}, on ? h('span.ok', {}, 'running') : h('span.dim', {}, 'stopped')),
+      h('td', {}, on ? h('span.ok', {}, 'running') : asleep.has(m.n) ? h('span.warn', {}, 'suspended') : h('span.dim', {}, 'stopped')),
       h('td', {},
-        h('button', { disabled: on || !me, onclick: () => openMachine(m.n) }, 'open'),
+        h('button', { disabled: on || !me, onclick: () => openMachine(m.n) }, asleep.has(m.n) && !on ? 'resume' : 'open'),
         h('button', {
           disabled: !me,
           onclick: run(async () => {

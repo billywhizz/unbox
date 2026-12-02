@@ -74,7 +74,7 @@ to each other. It can also run on its own, on any relay, for machines that name 
 node exit.js --relay wss://relay.example.com:4000 --allow <identity>   # prints its address
 ```
 
-Stopping it removes what it set up: a TUN device, a 10.0.0.0/8 route, an nftables table `ip unbox` with a masquerade
+Stopping it removes what it set up: a TUN device, a 10.0.0.0/8 route, an nftables table `ip unbox_<tun>` with a masquerade
 rule.
 
 Tests (`tests/`, plain node; `npm test` runs the first four):
@@ -84,6 +84,8 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 - `serve-test.js`: what serve.js serves and refuses (keys, dot-paths), gzip, ETags, cache headers.
 - `p2p-test.js`: identities and backups, knocks, WireGuard and routing between pages (worker threads, IndexedDB and
   WebRTC faked), a relay that starts late.
+- `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js under Node (JSPI) with stand-ins for the
+  page: boot, leave state, suspend, resume in a second page, check the state (and with `--disk`, the disk).
 - `exit-test.js` (`npm run test:exit`): a guest pings 8.8.8.8 through a real exit, the relay's (`--exit`) and a standalone
   one; needs root, Node 26.1+,
   node-datachannel, `ip` and `nft`, and skips without them.

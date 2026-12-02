@@ -22,6 +22,12 @@ const [major, minor] = process.versions.node.split('.').map(Number)
 if (major < 26 || (major === 26 && minor < 1)) skip(`needs Node 26.1+ (node:ffi), this is ${process.version}`)
 if (process.getuid?.() !== 0) skip('needs root (a TUN device, NAT)')
 try { await import('node-datachannel/polyfill') } catch { skip('needs node-datachannel: npm install') }
+{ // one exit per host: don't run next to a live one (its 10.0.0.0/8 route would take the replies)
+  let routes = ''
+  try { routes = execFileSync('ip', ['route']).toString() } catch {}
+  const live = routes.split('\n').find(l => l.startsWith('10.0.0.0/8 '))
+  if (live) skip(`an exit is already running on this host (${live.trim()})`)
+}
 for (const cmd of ['ip', 'nft']) { try { execFileSync(cmd, ['--version'], { stdio: 'ignore' }) } catch (e) { if (e.code === 'ENOENT') skip(`needs ${cmd} on PATH`) } }
 
 const dir = fileURLToPath(new URL('..', import.meta.url)) // the repository root
