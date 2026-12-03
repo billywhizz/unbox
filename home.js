@@ -252,7 +252,7 @@ async function peersSection (list) {
         h('td', {}, h('button', { onclick: run(async () => { await forget(p.id); await render() }) }, 'forget')))))]
 }
 
-async function relaySection () {
+async function relaySection (me) {
   const saved = await setting('relay')
   const input = h('input', {
     value: saved ?? '', placeholder: `e.g. ${DEFAULT_RELAY} (empty: the default)`, size: 44,
@@ -271,13 +271,12 @@ async function relaySection () {
       }, 'save'),
       h('span.dim', {}, params.get('relay') ? ` this link uses ${params.get('relay')}` : ` in use: ${saved || DEFAULT_RELAY}`)),
     h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js'),
-    ...await exitSection()]
+    ...await exitSection(me)]
 }
 
-async function exitSection () {
+async function exitSection (me) {
   const saved = await setting('exit')
   const relayExit = (await setting('relayExit')) !== false
-  const me = await identity()
   const input = h('input', {
     value: saved ?? '', placeholder: 'e.g. Qm3x…(43 characters)…k9Zs.0, or empty for the relay\'s exit', size: 52,
     title: 'Only for a standalone exit (node exit.js), which prints its address when it starts: <identity>.0. ' +
@@ -302,8 +301,9 @@ async function exitSection () {
       h('span.dim', {}, saved ? ` in use: ${short(saved)} (instead of the relay's)` : ' or a particular exit (node exit.js) by its address')),
     h('p.dim', {}, 'An exit carries everything that isn\'t another machine: the network it runs on, and the internet if ' +
       'that network has it. Without one, machines only reach each other. Machines read this when they start.'),
-    h('p.dim', {}, 'An exit only serves identities it allows. Yours is ', h('code', { title: 'select to copy' }, me.id),
-      ': its operator adds it with relay.js --exit-allow (or exit.js --allow).')]
+    h('p.dim', {}, 'An exit only serves identities it allows. ', me
+      ? ['Yours is ', h('code', { title: 'select to copy' }, me.id), ': its operator adds it with relay.js --exit-allow (or exit.js --allow).']
+      : 'Make an identity first (above): its operator adds it with relay.js --exit-allow (or exit.js --allow).')]
 }
 
 // ---- page ----
@@ -322,7 +322,7 @@ async function render () {
       ...await machinesSection(me, list, allDisks),
       ...await disksSection(list, allDisks),
       ...await peersSection(await peers()),
-      ...await relaySection(),
+      ...await relaySection(me),
       h('h2', {}, 'about'),
       h('p.dim', {}, 'Source, licences and how to run your own: ', h('a', { href: 'https://github.com/billywhizz/unbox' }, 'github.com/billywhizz/unbox'))
     ]
