@@ -8,103 +8,99 @@
 <script src="xterm.js"></script>
 <script src="addon-fit.js"></script>
 <style>
-html, body { 
-  margin: 0; 
-  height: 100%; 
-  background-color: #272822; 
+/* Colours are all from the xterm 256-colour palette (the number is the index). */
+:root {
+  --bg: #1c1c1c;      /* 234 */
+  --bar: #262626;     /* 235 */
+  --line: #3a3a3a;    /* 237 */
+  --fg: #d0d0d0;      /* 252 */
+  --dim: #808080;     /* 244 */
+  --red: #ff5f5f;     /* 203 */
+  --green: #87d75f;   /* 113 */
+  --yellow: #ffd75f;  /* 221 */
+  --blue: #5fafff;    /* 75 */
+  --font: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  --barh: 20px;
 }
-#status {
-  border: 4px solid #171812; 
-  position: absolute; 
-  top: 0px; 
-  left: 0px; 
-  right: 0px; 
-  height: 90px;
-  max-height: 90px;
-  margin: 0; 
-  color: #a6a69c; 
-  font: 9px/1.35 ui-monospace, monospace; 
-  white-space: pre-wrap; 
-  overflow: auto;
-  scrollbar-width: none;
-  padding: 4px;
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px/16px var(--font); overflow: hidden; }
+button, input { font: inherit; color: inherit; }
+
+/* the status bar: one line */
+#bar {
+  position: absolute; top: 0; left: 0; right: 0; height: var(--barh); box-sizing: border-box;
+  display: flex; align-items: center; gap: 12px; padding: 2px 6px;
+  background: var(--bar); border-bottom: 1px solid var(--line); white-space: nowrap;
 }
-#terminal {
-  border: 4px solid #171812; 
-  background-color: #272822; 
-  position: absolute; 
-  top: 98px; 
-  left: 0px; 
-  right: 0px; 
-  bottom: 0px; 
-  padding: 4px;
-}
+#bar .dim, .dim { color: var(--dim); }
+#b-last { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#bar button { background: none; border: 0; padding: 0; cursor: pointer; color: var(--dim); }
+#bar button:hover { color: var(--fg); }
+#bar button:disabled { cursor: default; color: var(--line); }
+#bar button.alert { color: var(--red); }
+#bar button.open { color: var(--blue); }
+.off { color: var(--line); }
+.on-tx { color: var(--green); }
+.on-rx { color: var(--blue); }
+.on-disk { color: var(--yellow); }
+.st-boot { color: var(--yellow); }
+.st-run { color: var(--green); }
+.st-exit { color: var(--red); }
+.st-sleep { color: var(--dim); }
+#connect-to { width: 36ch; background: var(--bg); border: 1px solid var(--line); padding: 0 4px; height: 16px; outline: none; }
+#connect-to:focus { border-color: var(--blue); }
+
+/* the terminal: everything else */
+#terminal { position: absolute; top: var(--barh); left: 0; right: 0; bottom: 0; padding: 2px 0 0 4px; }
 .xterm .xterm-scrollable-element > .scrollbar { display: none !important; }
+
+/* the log: an overlay under the bar */
+#log {
+  position: absolute; top: var(--barh); right: 0; z-index: 10; margin: 0;
+  width: min(100ch, 100%); max-height: 60%; box-sizing: border-box; overflow: auto;
+  padding: 4px 8px; background: var(--bar); border: 1px solid var(--line); border-top: 0;
+  white-space: pre-wrap; word-break: break-all; font: inherit; user-select: text;
+}
+#log .err { color: var(--red); }
+
+/* a knock: allow / block / ignore */
 .ask {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 10;
-  background-color: #3e3d32;
-  color: #f8f8f2;
-  border: 2px solid #f92672;
-  padding: 6px 8px;
-  font: 12px/1.6 ui-monospace, monospace;
+  position: absolute; top: calc(var(--barh) + 4px); right: 4px; z-index: 20;
+  background: var(--bar); border: 1px solid var(--yellow); padding: 4px 8px;
 }
-.ask button {
-  margin-left: 6px;
-  background-color: #272822;
-  color: #a6e22e;
-  border: 1px solid #75715e;
-  font: inherit;
-  cursor: pointer;
-}
-#connect-to {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  width: 340px;
-  z-index: 5;
-  background-color: #3e3d32;
-  color: #f8f8f2;
-  border: 1px solid #75715e;
-  padding: 2px 6px;
-  font: 11px/1.5 ui-monospace, monospace;
-}
-#connect-to:focus { outline: 1px solid #66d9ef; }
-#suspend {
-  position: absolute;
-  top: 10px;
-  right: 362px;
-  z-index: 5;
-  background-color: #3e3d32;
-  color: #fd971f;
-  border: 1px solid #75715e;
-  padding: 1px 8px;
-  font: 11px/1.5 ui-monospace, monospace;
-  cursor: pointer;
-}
-#suspend:disabled { color: #75715e; cursor: default; }
+.ask button { margin-left: 8px; background: var(--bg); border: 1px solid var(--line); padding: 0 6px; cursor: pointer; }
+.ask button:hover { border-color: var(--fg); }
 </style>
 </head>
 <body>
+<div id="bar">
+  <span id="b-state" class="st-boot" title="machine: booting / running / stopped / suspended">●</span>
+  <span id="b-name"></span>
+  <span title="network: ▲ sent ▼ received"><span id="b-tx" class="off">▲</span><span id="b-rx" class="off">▼</span></span>
+  <span id="b-disk" class="off" title="disk activity">◆</span>
+  <span id="b-peers" class="dim" title="peers with a WireGuard session"></span>
+  <span id="b-last" class="dim"></span>
+  <input id="connect-to" hidden placeholder="paste a machine link or address, Enter" spellcheck="false">
+  <button id="b-connect" hidden title="connect to another machine">⇄ connect</button>
+  <button id="b-log" title="the log (Esc closes)">≡ log</button>
+  <button id="suspend" hidden title="save this machine's state and stop it; opening it again resumes it">■ suspend</button>
+  <span id="b-clock" class="dim"></span>
+</div>
 <div id="terminal"></div>
-<pre id="status"></pre>
-<input id="connect-to" hidden placeholder="connect to: paste a machine link, Enter" spellcheck="false">
-<button id="suspend" hidden title="save this machine's state and stop it; opening it again resumes it">suspend</button>
+<pre id="log" hidden></pre>
 <script>
 const term = new Terminal({
-  fontFamily: 'monospace',
-  fontSize: 10,
+  fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font'),
+  fontSize: 13,
   fontWeight: 'normal',
-  fontWeightBold: 'normal',
+  fontWeightBold: 'bold',
   overviewRuler: { width: 0 },
+  // 256-colour palette entries for the 16 ANSI colours
   theme: {
-    background: '#272822', foreground: '#f8f8f2', cursor: '#f8f8f2',
-    black: '#333333', red: '#C4265E', green: '#86B42B', yellow: '#B3B42B',
-    blue: '#6A7EC8', magenta: '#8C6BC8', cyan: '#56ADBC', white: '#e3e3dd',
-    brightBlack: '#666666', brightRed: '#f92672', brightGreen: '#A6E22E', brightYellow: '#e2e22e',
-    brightBlue: '#819aff', brightMagenta: '#AE81FF', brightCyan: '#66D9EF', brightWhite: '#f8f8f2',
+    background: '#1c1c1c', foreground: '#d0d0d0', cursor: '#d0d0d0', selectionBackground: '#4e4e4e',
+    black: '#262626', red: '#d75f5f', green: '#87af5f', yellow: '#d7af5f',
+    blue: '#5f87af', magenta: '#af87af', cyan: '#5fafaf', white: '#bcbcbc',
+    brightBlack: '#626262', brightRed: '#ff8787', brightGreen: '#afd787', brightYellow: '#ffff5f',
+    brightBlue: '#87afd7', brightMagenta: '#af87ff', brightCyan: '#87d7d7', brightWhite: '#eeeeee',
   },
 })
 const fitAddon = new FitAddon.FitAddon()

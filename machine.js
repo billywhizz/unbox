@@ -12,11 +12,33 @@ import { identity, machine as machineRecord, disk as diskRecord, relayUrl, setti
 import { openDisk } from './disks.js'
 
 const ext = globalThis.unkernelConsole
-const statusEl = document.getElementById('status')
+// ---- the status bar (one line) and the log overlay ----
+const $ = id => document.getElementById(id)
+const logEl = $('log'), logButton = $('b-log'), lastEl = $('b-last')
 const t0 = performance.now()
-const marks = []
-const mark = name => { marks.push(`${(performance.now() - t0).toFixed(1).padStart(8)} ms  ${name}`); statusEl.textContent = marks.join('\n') }
-const fail = msg => { mark(`ERROR: ${msg}`); throw new Error(msg) }
+const mark = name => {
+  const line = document.createElement('div')
+  line.textContent = `${(performance.now() - t0).toFixed(1).padStart(8)} ms  ${name}`
+  const err = name.startsWith('ERROR')
+  if (err) { line.className = 'err'; if (logEl.hidden) logButton.classList.add('alert') }
+  const end = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 4
+  logEl.append(line)
+  if (end) logEl.scrollTop = logEl.scrollHeight
+  lastEl.textContent = name.split('\n')[0]
+  lastEl.title = name
+}
+function showLog (show) {
+  logEl.hidden = !show
+  logButton.classList.toggle('open', show)
+  if (show) { logButton.classList.remove('alert'); logEl.scrollTop = logEl.scrollHeight } else ext.focus?.()
+}
+logButton.onclick = () => showLog(logEl.hidden)
+lastEl.onclick = () => showLog(true)
+addEventListener('keydown', e => { if (e.key === 'Escape' && !logEl.hidden) showLog(false) })
+const setState = (cls, what) => { $('b-state').className = cls; $('b-state').title = `machine: ${what}` }
+const clock = () => { $('b-clock').textContent = new Date().toTimeString().slice(0, 8) }
+clock(); setInterval(clock, 1000)
+const fail = msg => { mark(`ERROR: ${msg}`); setState('st-exit', 'failed'); throw new Error(msg) }
 // Anything that escapes (a throw in module code, a rejected promise) goes to the status too.
 window.addEventListener('error', e => mark(`ERROR: ${e.error?.stack ?? e.message}`))
 window.addEventListener('unhandledrejection', e => mark(`ERROR: ${e.reason?.stack ?? e.reason}`))
@@ -49,6 +71,7 @@ if (!me) { home(); throw new Error('no identity yet') }
 const machine = Number.isInteger(N) && N >= 0 && N < MACHINES ? await machineRecord(N) : null
 if (!machine) { home(); throw new Error(`no machine ${N}`) }
 document.title = `${machine.name} - unbox`
+$('b-name').textContent = machine.name
 // One tab per machine: a Web Lock held until the tab goes away (the landing page lists the held ones as running).
 let releaseLock = () => {} // a suspended machine lets go, so another tab can resume it
 const mine = await new Promise(resolve => navigator.locks.request(`unbox-machine-${N}`, { ifAvailable: true },
@@ -106,16 +129,19 @@ const netReady = (async () => {
     c.knock(e.data.peer)
     bc.postMessage({ type: 'knocking', n: N, peer: e.data.peer })
   }
-  const field = document.getElementById('connect-to')
-  field.hidden = false
+  const field = $('connect-to'), connectButton = $('b-connect')
+  connectButton.hidden = false
+  const showField = show => { field.hidden = !show; connectButton.classList.toggle('open', show); if (show) field.focus(); else ext.focus?.() }
+  connectButton.onclick = () => showField(field.hidden)
   field.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { field.value = ''; showField(false); return }
     if (e.key !== 'Enter') return
     const v = field.value.trim()
     let peer = v
     try { peer = new URL(v).searchParams.get('peer') ?? v } catch {}
     field.value = ''
-    c.knock(peer)
-    ext.focus?.()
+    if (peer) c.knock(peer)
+    showField(false)
   })
   return c
 })()
@@ -243,6 +269,7 @@ let exited = false, switches = 0, firstOutput = false
 function finish (code, why) {
   if (exited) return
   exited = true
+  setState('st-exit', `stopped (exit ${code})`)
   mark(`exit ${code} (${why}), ${switches} task switches`)
   if (disk) {
     const s = disk.stats
@@ -306,7 +333,7 @@ const wasi = {
     let total = 0
     for (const [p, len] of iovecs(iovs >>> 0, n)) {
       if (!len) continue
-      if (fd === 1) { if (!firstOutput) { firstOutput = true; mark('first console byte') } consoleWrite(p, len) }
+      if (fd === 1) { if (!firstOutput) { firstOutput = true; mark('first console byte'); setState('st-run', 'running') } consoleWrite(p, len) }
       else if (fd === 2) stderrText = (stderrText + decoder.decode(u8.subarray(p, p + len))).slice(-4096)
       else return E.BADF
       total += len
@@ -644,7 +671,13 @@ function snapshotPoint (result, blocker, freeMap, freeBits) {
     db.close()
     net?.close()
     releaseLock()
-    mark(`suspended (${header.saved}). Reload this tab, or open the machine from the landing page, to resume.`)
+    setState('st-sleep', 'suspended')
+    mark(`suspended (${header.saved}): resume brings it back (so does reloading this tab or opening it from the landing page).`)
+    // the toggle: resuming is loading the page again (it finds the snapshot)
+    suspendButton.textContent = '▶ resume'
+    suspendButton.title = 'resume this machine from its saved state'
+    suspendButton.onclick = () => location.reload()
+    suspendButton.disabled = false
   })().catch(e => mark(`suspend: saving failed: ${e}; the machine is stopped, its disk as it was`))
   return 0
 }
@@ -690,3 +723,18 @@ if (resumed) {
 const suspendButton = document.getElementById('suspend')
 suspendButton.hidden = false
 suspendButton.onclick = () => { suspendButton.disabled = true; suspend().catch(e => { mark(`suspend: ${e}`); suspendButton.disabled = false }) }
+
+// activity lights: on for one tick when a counter moved
+let seen = { tx: 0, rx: 0, disk: 0 }
+setInterval(() => {
+  const now = { tx: net?.stats.tx ?? 0, rx: net?.stats.rx ?? 0, disk: disk ? disk.stats.reads + disk.stats.writes : 0 }
+  $('b-tx').className = now.tx !== seen.tx ? 'on-tx' : 'off'
+  $('b-rx').className = now.rx !== seen.rx ? 'on-rx' : 'off'
+  $('b-disk').className = now.disk !== seen.disk ? 'on-disk' : 'off'
+  seen = now
+  if (net) {
+    let n = 0
+    for (const p of net.peers.values()) if (p.established) n++
+    $('b-peers').textContent = `${n} peer${n === 1 ? '' : 's'}`
+  }
+}, 200)
