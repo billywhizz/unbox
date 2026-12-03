@@ -4,7 +4,7 @@
 // a shared machine link (?peer=<id>.<n>[&relay=...]).
 import {
   identity, createIdentity, restoreIdentity, machines, addMachine, removeMachine, peers, disallow, block, forget,
-  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES,
+  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES, normalizeRelay,
   disks, addDisk, removeDisk, renameDisk, attachDisk
 } from './identity.js'
 import { usage, cloneDisk, exportDisk, importDisk } from './disks.js'
@@ -254,10 +254,21 @@ async function peersSection (list) {
 
 async function relaySection () {
   const saved = await setting('relay')
-  const input = h('input', { value: saved ?? '', placeholder: DEFAULT_RELAY, size: 40 })
+  const input = h('input', {
+    value: saved ?? '', placeholder: `e.g. ${DEFAULT_RELAY} (empty: the default)`, size: 44,
+    title: 'Your relay\'s address: wss://host:port, or the https://host:port you open it at in the browser, or just host:port'
+  })
   return [h('h2', {}, 'relay'),
     h('p', {}, input,
-      h('button', { onclick: run(async () => { await setSetting('relay', input.value.trim() || null); await render() }) }, 'save'),
+      h('button', {
+        onclick: run(async () => {
+          const v = input.value.trim()
+          const url = v ? normalizeRelay(v) : null
+          if (v && !url) throw new Error(`not a relay address: ${v} (try wss://host:port)`)
+          await setSetting('relay', url)
+          await render()
+        })
+      }, 'save'),
       h('span.dim', {}, params.get('relay') ? ` this link uses ${params.get('relay')}` : ` in use: ${saved || DEFAULT_RELAY}`)),
     h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js'),
     ...await exitSection()]
@@ -266,7 +277,12 @@ async function relaySection () {
 async function exitSection () {
   const saved = await setting('exit')
   const relayExit = (await setting('relayExit')) !== false
-  const input = h('input', { value: saved ?? '', placeholder: 'an exit\'s address (<id>.0), or empty', size: 52 })
+  const me = await identity()
+  const input = h('input', {
+    value: saved ?? '', placeholder: 'e.g. Qm3x…(43 characters)…k9Zs.0, or empty for the relay\'s exit', size: 52,
+    title: 'Only for a standalone exit (node exit.js), which prints its address when it starts: <identity>.0. ' +
+      'Not a URL: for the relay\'s own exit leave this empty and tick the box above.'
+  })
   const box = h('input', { type: 'checkbox', checked: relayExit, onchange: run(async e => { await setSetting('relayExit', e.target.checked); await render() }) })
   return [h('h2', {}, 'exit'),
     h('p', {}, h('label', {}, box, ' use the relay\'s exit when it has one'),
@@ -275,14 +291,19 @@ async function exitSection () {
       h('button', {
         onclick: run(async () => {
           const v = input.value.trim()
-          if (v && !parseAddr(v)) throw new Error(`not a machine address: ${v}`)
+          if (v && /^[a-z]+:\/\/|:\d+\/?$/i.test(v)) {
+            throw new Error(`${v} looks like a relay: put it in the relay field above, leave this empty and tick "use the relay's exit"`)
+          }
+          if (v && !parseAddr(v)) throw new Error(`not an exit address: ${v} (an exit prints it at start: <identity>.0)`)
           await setSetting('exit', v || null)
           await render()
         })
       }, 'save'),
       h('span.dim', {}, saved ? ` in use: ${short(saved)} (instead of the relay's)` : ' or a particular exit (node exit.js) by its address')),
     h('p.dim', {}, 'An exit carries everything that isn\'t another machine: the network it runs on, and the internet if ' +
-      'that network has it. Without one, machines only reach each other. Machines read this when they start.')]
+      'that network has it. Without one, machines only reach each other. Machines read this when they start.'),
+    h('p.dim', {}, 'An exit only serves identities it allows. Yours is ', h('code', { title: 'select to copy' }, me.id),
+      ': its operator adds it with relay.js --exit-allow (or exit.js --allow).')]
 }
 
 // ---- page ----

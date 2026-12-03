@@ -262,5 +262,17 @@ export async function setSetting (key, value) { await req((await store('settings
 // The relay: ?relay= on the page, else the landing page's setting, else DEFAULT_RELAY.
 export async function relayUrl (params) {
   const r = params?.get('relay') || await setting('relay') || DEFAULT_RELAY
-  return `${r.replace(/\/+$/, '')}/`
+  return normalizeRelay(r) ?? `${r.replace(/\/+$/, '')}/`
+}
+// What people paste for a relay: the https:// address they opened in the browser, a bare host:port, or ws(s)://.
+// Returns the wss:// (ws:// for http://) URL with a trailing slash, or null if it isn't one.
+export function normalizeRelay (s) {
+  s = (s ?? '').trim()
+  if (!s) return null
+  if (!/^[a-z]+:\/\//i.test(s)) s = `wss://${s}`
+  let u
+  try { u = new URL(s) } catch { return null }
+  const scheme = { 'https:': 'wss:', 'wss:': 'wss:', 'http:': 'ws:', 'ws:': 'ws:' }[u.protocol]
+  if (!scheme || !u.host) return null
+  return `${scheme}//${u.host}/`
 }
