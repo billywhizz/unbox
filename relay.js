@@ -1,12 +1,14 @@
 // unbox relay: a dumb, open signaling relay. Zero dependencies: plain `node`.
 //
 //   node relay.js [--host 0.0.0.0] [--port 4000] [--cert cert.pem --key key.pem]
-//                 [--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key exit-key.pem] [--exit-tun unbox0]]
+//                 [--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key exit-key.pem] [--exit-tun unbox0]
+//                         [--exit-stun stun:HOST:PORT]]
 //
 // --exit also runs an exit (exit.js: Linux, root, Node 26.1+, `npm install` once) and announces it in every welcome,
 // so machines using this relay can reach the network it runs on (and the internet, if that network has it). Only
-// for a relay on a private or protected network; the allow list decides who gets through. Without --exit: plain
-// node, no npm.
+// for a relay on a private or protected network; the allow list decides who gets through. --exit-stun: a STUN
+// server for the exit, needed when it is behind NAT (a cloud instance) so browsers elsewhere can reach it.
+// Without --exit: plain node, no npm.
 //
 // With --cert/--key it serves https + wss://, without them http + ws:// (local testing). GET / answers a one-line
 // status (a health check); every other use is a WebSocket upgrade.
@@ -49,9 +51,9 @@ const MACHINES = 16
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] ' +
-  '[--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key FILE] [--exit-tun NAME]]'
+  '[--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key FILE] [--exit-tun NAME] [--exit-stun URL]]'
 const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, exit: false, 'exit-allow': '', 'exit-allow-any': false,
-  'exit-key': 'exit-key.pem', 'exit-tun': 'unbox0' }
+  'exit-key': 'exit-key.pem', 'exit-tun': 'unbox0', 'exit-stun': null }
 const flags = new Set(['exit', 'exit-allow-any'])
 const argv = process.argv.slice(2)
 for (let i = 0; i < argv.length; i++) {
@@ -262,7 +264,7 @@ function startExit () {
       const { startExit } = await import('./exit.js')
       const exit = await startExit({ relay: `ws://127.0.0.1:${loop.address().port}/`, log,
         allow: opts['exit-allow'].split(',').map(s => s.trim()).filter(Boolean), allowAny: opts['exit-allow-any'],
-        key: opts['exit-key'], tun: opts['exit-tun'] })
+        key: opts['exit-key'], tun: opts['exit-tun'], stun: opts['exit-stun'] })
       exitAddr = exit.addr
       for (const c of peers.values()) if (c.addr !== exitAddr) sendJSON(c, { type: 'exit', exit: exitAddr }) // those already here
       log(`announcing the exit ${short(exitAddr)} in every welcome`)

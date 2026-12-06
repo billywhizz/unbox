@@ -67,13 +67,16 @@ setup-alpine -e                    # (re)mount and enter Alpine: a login shell i
 ```
 
 Inside you have Alpine's `apk`, and whatever you installed (`bash`, `vim`, `node`, ...). Alpine's root is the
-machine's `/root/alpine`; Alpine's home directory is `/root/alpine/root` (the shell starts in `/`: `cd` takes you
-home). The prompt and aliases are the machine's: `setup-alpine` copies the machine's `/etc/profile` into Alpine as
+machine's `/root/alpine`, bind-mounted onto itself so that `df` inside Alpine shows the disk as `/`; Alpine's home
+directory (where `setup-alpine -e` starts you) is `/root/alpine/root`. The prompt and aliases are the machine's: `setup-alpine` copies the machine's `/etc/profile` into Alpine as
 `/etc/profile.d/unbox.sh` every time it runs (Alpine's own profile sets its PS1 first, then reads `profile.d`), so an
 Alpine set up with an older initramfs gets it on the next `setup-alpine -e`. Your own settings for Alpine go in
 Alpine's `/root/.profile` or another file in its `/etc/profile.d/`. `exit` brings you back to the busybox shell.
 
 ### 4. Enter Alpine automatically at every start
+
+With a disk, `setup-alpine` does this for you: it adds the line `setup-alpine -e` to the machine's `/root/.profile`
+(once; it says so when it does). By hand, or with an Alpine set up by an older initramfs:
 
 ```sh
 echo 'setup-alpine -e' >> /root/.profile
@@ -81,8 +84,8 @@ echo 'setup-alpine -e' >> /root/.profile
 
 `/root/.profile` is on the disk, and the login shell runs it at every start (step 5 above). `setup-alpine -e` only
 remounts and enters (no network needed once Alpine is unpacked). When you `exit` Alpine you're back in the busybox
-shell; `exit` there stops the machine. To stop entering Alpine automatically, edit `/root/.profile` from the busybox
-shell.
+shell; `exit` there stops the machine. To stop entering Alpine automatically, delete that line from `/root/.profile`
+in the busybox shell (running `setup-alpine` again adds it back).
 
 ### 5. Stopping and starting
 

@@ -75,8 +75,11 @@ export async function startExit ({ relay, allow = [], allowAny = false, key = 'e
     sh('ip', ['link', 'set', tun, 'up'])
     writeFileSync('/proc/sys/net/ipv4/ip_forward', '1')
     removeNat()
-    sh('nft', ['-f', '-'], `table ip ${table} {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n    iifname "${tun}" masquerade\n  }\n}\n`)
-  } catch (e) { throw new Error(`setting up ${tun}: ${e.stderr?.toString().trim() || e.message}`) }
+    // rules as arguments, not `nft -f -`: some nft versions (Ubuntu's) refuse a pipe ("Not a regular file: /dev/stdin")
+    sh('nft', ['add', 'table', 'ip', table])
+    sh('nft', ['add', 'chain', 'ip', table, 'postrouting', '{ type nat hook postrouting priority srcnat; policy accept; }'])
+    sh('nft', ['add', 'rule', 'ip', table, 'postrouting', 'iifname', `"${tun}"`, 'masquerade'])
+  } catch (e) { removeNat(); throw new Error(`setting up ${tun}: ${e.stderr?.toString().trim() || e.message}`) }
   // On the way out: the NAT table, then straight out with _exit(). process.exit() runs the native libraries' exit
   // handlers, and node-datachannel's can hang there (its threads), with the event loop stopped, so no timer helps.
   const _exit = libc.getFunction('_exit', { arguments: ['int32'], return: 'void' })
