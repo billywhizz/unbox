@@ -1,6 +1,6 @@
 // unbox relay: a dumb, open signaling relay. Zero dependencies: plain `node`.
 //
-//   node relay.js [--host 0.0.0.0] [--port 4000] [--cert cert.pem --key key.pem]
+//   node relay.js [--host 0.0.0.0] [--port 4000] [--cert cert.pem --key key.pem] [--site https://billywhizz.io/unbox/]
 //                 [--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key exit-key.pem] [--exit-tun unbox0]
 //                         [--exit-stun stun:HOST:PORT]]
 //
@@ -10,7 +10,9 @@
 // server for the exit, needed when it is behind NAT (a cloud instance) so browsers elsewhere can reach it.
 // Without --exit: plain node, no npm.
 //
-// With --cert/--key it serves https + wss://, without them http + ws:// (local testing). GET / answers a one-line
+// It prints links that open unbox (--site: where its pages are) with this relay. With --cert/--key it serves https + wss://,
+// without them http + ws://, which is enough on one computer or a local network: Chrome lets an https page use ws:// to
+// localhost and to private IP addresses, after asking. A relay for everyone needs a certificate. GET / answers a one-line
 // status (a health check); every other use is a WebSocket upgrade.
 //
 // What it does: lets browser tabs find each other. A tab proves it holds an Ed25519 identity key, gets an address
@@ -40,7 +42,8 @@
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { readFileSync } from 'node:fs'
-import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto'
+import { createHash, createPublicKey, randomBytes, verify, X509Certificate } from 'node:crypto'
+import { networkInterfaces } from 'node:os'
 
 const MAX_PAYLOAD = 16384        // bytes per message
 const MAX_BUFFERED = 1 << 20     // bytes queued to a slow reader before it is closed
@@ -50,9 +53,9 @@ const HELLO_TIMEOUT = 10000, PING_EVERY = 30000, DEAD_AFTER = 75000 // ms
 const MACHINES = 16
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
-const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] ' +
+const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] [--site URL] ' +
   '[--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key FILE] [--exit-tun NAME] [--exit-stun URL]]'
-const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, exit: false, 'exit-allow': '', 'exit-allow-any': false,
+const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, site: 'https://billywhizz.io/unbox/', exit: false, 'exit-allow': '', 'exit-allow-any': false,
   'exit-key': 'exit-key.pem', 'exit-tun': 'unbox0', 'exit-stun': null }
 const flags = new Set(['exit', 'exit-allow-any'])
 const argv = process.argv.slice(2)
@@ -251,8 +254,22 @@ server.on('clientError', (_, socket) => socket.destroy())
 server.listen(port, opts.host, () => {
   const { address, port } = server.address()
   log(`unbox relay on ${tls ? 'wss' : 'ws'}://${address}:${port}/`)
+  for (const [what, host] of reachableAt(address)) console.log(`  ${what}: ${opts.site}?relay=${tls ? 'wss' : 'ws'}://${host}:${port}`)
   if (opts.exit) startExit()
 })
+// Where browsers can reach this relay: the certificate's names, or without one this computer and its private addresses.
+function reachableAt (address) {
+  if (tls) {
+    const names = new X509Certificate(readFileSync(opts.cert)).subjectAltName ?? ''
+    return [...names.matchAll(/(?:DNS|IP Address):([^,\s]+)/g)].map(m => m[1]).filter(n => !/[*:]/.test(n)).map(n => ['open', n])
+  }
+  const local = ['on this computer', 'localhost']
+  if (address.startsWith('127.') || address === '::1') return [local]
+  const own = Object.entries(networkInterfaces()).filter(([name]) => !name.startsWith('unbox') && name !== opts['exit-tun']) // not an exit's TUN
+    .flatMap(([, addresses]) => addresses).filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address)
+  const ips = (address === '0.0.0.0' || address === '::' ? own : [address]).filter(ip => /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(ip))
+  return [...(own.includes(address) ? [] : [local]), ...ips.map(ip => ['on your network', ip])]
+}
 
 // ---- --exit: exit.js in this process, connected over a loopback-only plain listener (no certificate needed) ----
 let exitAddr = null

@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
+import { normalizeRelay, shareLink, DEFAULT_RELAY } from '../identity.js'
 
 const dir = fileURLToPath(new URL('..', import.meta.url)) // the repository root
 const port = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
@@ -117,6 +118,18 @@ try {
   }
   while (await a2.next(200).then(() => true, () => false)) delivered++
   check(limited > 0 && delivered >= 190 && delivered + limited === 260, `rate limit: ${delivered} delivered, ${limited} refused`)
+
+  // ---- addresses and links ----
+  check(relayLog.includes(`https://billywhizz.io/unbox/?relay=ws://localhost:${port}\n`), 'it prints a link that opens unbox with this relay')
+  const typed = { '192.168.1.10:4000': 'ws://192.168.1.10:4000/', '172.16.0.2:4000': 'ws://172.16.0.2:4000/', '10.0.0.5': 'ws://10.0.0.5/', 'localhost:4000': 'ws://localhost:4000/',
+    'nas.local:4000': 'ws://nas.local:4000/', '172.32.0.1:4000': 'wss://172.32.0.1:4000/', 'relay.example.com:4000': 'wss://relay.example.com:4000/',
+    '10.example.com': 'wss://10.example.com/', 'https://relay.example.com:4000/': 'wss://relay.example.com:4000/', 'ws://172.16.0.2:4000/': 'ws://172.16.0.2:4000/' }
+  for (const [s, want] of Object.entries(typed)) if (normalizeRelay(s) !== want) check(false, `${s} -> ${normalizeRelay(s)}, not ${want}`)
+  check(true, 'a typed relay address: ws:// for local ones, wss:// for others, as given with a scheme')
+  globalThis.location = { href: 'https://x.test/unbox/machine.html?n=0' }
+  const other = shareLink('ID.0', 'ws://172.16.0.2:4000/')
+  check(other.searchParams.get('relay') === 'ws://172.16.0.2:4000/' && other.searchParams.get('peer') === 'ID.0' && other.pathname === '/unbox/' &&
+    !shareLink('ID.0', DEFAULT_RELAY).searchParams.has('relay'), 'a machine\'s link names the relay, unless it is the default one')
 
   console.log(`all ${passed} passed`)
   stop(0)

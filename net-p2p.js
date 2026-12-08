@@ -48,7 +48,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   const byIp = new Map()     // u32 address -> peer
   const wanted = new Set()   // addresses we knock on (and again after a failure)
   const asking = new Set()   // addresses with a prompt open
-  let ws = null, ready = false, closed = false
+  let ws = null, ready = false, closed = false, hinted = false
   // The guest's MAC is ours to give (machine.js wasm_driver_net_init: 02:00 + its IPv4 address), so packets for it can
   // be delivered before it has sent anything (a freshly booted guest is silent until something wakes it).
   const guestMac = Uint8Array.from([0x02, 0x00, ...guestIp])
@@ -72,7 +72,8 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
         if (socket.readyState !== WebSocket.CLOSED) socket.close()
         if (!closed) {
           log(was ? `relay closed${e ? ` (${e.code}${e.reason ? ` ${e.reason}` : ''})` : ''}; reconnecting in ${RETRY / 1000} s`
-            : `relay ${relay} unreachable; trying again in ${RETRY / 1000} s`)
+            : `relay ${relay} unreachable; trying again in ${RETRY / 1000} s${hinted ? '' : ' (is it running? If the browser asked about access to your local network, allow it)'}`)
+          hinted = true
           setTimeout(reconnect, RETRY)
         }
       }

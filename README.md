@@ -35,25 +35,41 @@ allow / block / ignore prompt. Then, in the guests: `ip addr`, `ping <the other 
 
 ## Run your own
 
-Only Node.js (22 or later) is needed: no dependencies, no build step (the optional exit below needs more).
+Only Node.js (22 or later) is needed: no dependencies, no build step, and on your own network no certificate or DNS name.
 
 ```sh
-node gen-cert.js relay.example.com                 # a self-signed cert.pem + key.pem (trust cert.pem in your browser)
-node relay.js --cert cert.pem --key key.pem        # wss:// on port 4000 (without --cert/--key: ws://)
-node serve.js --cert cert.pem --key key.pem   # the pages over https
+git clone https://github.com/billywhizz/unbox && cd unbox
+node relay.js
 ```
 
-or with npm scripts
+It prints links like `https://billywhizz.io/unbox/?relay=ws://192.168.1.10:4000`. Open one, allow access to your local
+network when Chrome asks, and make a machine. Links you copy for others name your relay too. (You can also put the
+address, `192.168.1.10:4000`, in the landing page's relay field.)
+
+Use the IP address, not a name: Chrome lets an https page use a relay without a certificate only on `localhost`, private
+IP addresses and `.local` names.
+
+### A relay for everyone
+
+Beyond your own network the relay needs a name and a certificate browsers trust (Let's Encrypt, for example), and a port
+they can reach:
 
 ```sh
-npm run gen-cert -- relay.example.com
-npm run start-relay -- --cert cert.pem --key key.pem
-npm run start-web -- --cert cert.pem --key key.pem
+node relay.js --cert fullchain.pem --key privkey.pem      # wss:// on port 4000
 ```
 
-Pages need a secure context (https, or http on localhost). Point them at your relay by changing `DEFAULT_RELAY` in
-`identity.js`, in the landing page's relay field, or with `?relay=wss://host:port` on a link. The repository root
-is the site, so GitHub Pages can serve it as it is.
+`node gen-cert.js relay.example.com` makes a self-signed `cert.pem` and `key.pem` for testing (each browser has to be told to
+trust `cert.pem`).
+
+### Your own pages
+
+The repository root is the site, so GitHub Pages can serve it as it is; `DEFAULT_RELAY` in `identity.js` is the relay it uses,
+and `node relay.js --site URL` prints links to it. Pages need a secure context, https or `localhost`:
+
+```sh
+node serve.js                                      # http://localhost:8095/, on this computer only
+node serve.js --cert cert.pem --key key.pem        # https, for others
+```
 
 ### An exit (optional, proof of concept)
 

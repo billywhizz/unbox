@@ -8,7 +8,7 @@
 // The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes, drawn), attach ({ input (string),
 // resize (cols, rows) }) } before loading this module; drawn() is called once the bytes are on the screen); the window
 // size becomes the kernel's console size (the foreground process gets SIGWINCH).
-import { identity, machine as machineRecord, disk as diskRecord, relayUrl, setting, parseAddr, MACHINES, short } from './identity.js'
+import { identity, machine as machineRecord, disk as diskRecord, relayUrl, shareLink, setting, parseAddr, MACHINES, short } from './identity.js'
 import { consoleReader, shown } from './console.js'
 import { isolate } from './isolate.js'
 
@@ -139,11 +139,8 @@ const netReady = (async () => {
   const c = await connect({ relay: RELAY, module, me, n: N, onFrame: f => kernel.postMessage({ t: 'frame', f }, [f.buffer]), log: mark, ask: askUser,
     iceServers: params.getAll('stun').map(urls => ({ urls })), exit: parseAddr(exit) ? exit : null,
     relayExit: (await setting('relayExit')) !== false })
-  const share = new URL('./', location.href)
-  share.searchParams.set('peer', c.addr)
-  if (params.get('relay')) share.searchParams.set('relay', params.get('relay'))
   net = c
-  mark(`this machine: ${c.addr}\nothers connect with: ${share}`)
+  mark(`this machine: ${c.addr}\nothers connect with: ${shareLink(c.addr, RELAY)}`)
   for (const a of params.getAll('peer')) c.knock(a)
   // Knocks from elsewhere: the landing page ("connect" with this machine running) over a BroadcastChannel, and the
   // "connect to" field (a shared link or a bare <id>.<n>).

@@ -272,12 +272,24 @@ export async function relayUrl (params) {
   const r = params?.get('relay') || await setting('relay') || DEFAULT_RELAY
   return normalizeRelay(r) ?? `${r.replace(/\/+$/, '')}/`
 }
-// What people paste for a relay: the https:// address they opened in the browser, a bare host:port, or ws(s)://.
+// The link that asks to connect to a machine. It names the relay unless that is the default: both sides must use the same.
+export function shareLink (addr, relay) {
+  const u = new URL('./', location.href)
+  u.searchParams.set('peer', addr)
+  if (relay !== DEFAULT_RELAY) u.searchParams.set('relay', relay)
+  return u
+}
+// This computer, a private IPv4 address or a .local name: where an https page may use plain ws:// (Chrome, after asking;
+// it doesn't for other names, even if they resolve to a private address).
+export const isLocalHost = host => host === 'localhost' || /\.local$/i.test(host) ||
+  /^(127|10)(\.\d{1,3}){3}$|^192\.168(\.\d{1,3}){2}$|^172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}$/.test(host)
+// What people paste for a relay: the https:// address they opened in the browser, a bare host:port (ws:// if it is local,
+// else wss://), or ws(s)://.
 // Returns the wss:// (ws:// for http://) URL with a trailing slash, or null if it isn't one.
 export function normalizeRelay (s) {
   s = (s ?? '').trim()
   if (!s) return null
-  if (!/^[a-z]+:\/\//i.test(s)) s = `wss://${s}`
+  if (!/^[a-z]+:\/\//i.test(s)) s = `${isLocalHost(s.replace(/[:/].*$/, '')) ? 'ws' : 'wss'}://${s}`
   let u
   try { u = new URL(s) } catch { return null }
   const scheme = { 'https:': 'wss:', 'wss:': 'wss:', 'http:': 'ws:', 'ws:': 'ws:' }[u.protocol]

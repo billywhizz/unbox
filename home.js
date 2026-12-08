@@ -4,7 +4,7 @@
 // a shared machine link (?peer=<id>.<n>[&relay=...]).
 import {
   identity, createIdentity, restoreIdentity, machines, addMachine, removeMachine, peers, disallow, block, forget,
-  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES, normalizeRelay,
+  renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES, normalizeRelay, relayUrl, shareLink,
   disks, addDisk, removeDisk, renameDisk, attachDisk, setCpus
 } from './identity.js'
 import { usage, cloneDisk, exportDisk, importDisk } from './disks.js'
@@ -162,9 +162,7 @@ async function machinesSection (me, list, allDisks) {
         h('button', {
           disabled: !me,
           onclick: run(async () => {
-            const u = new URL('./', location.href)
-            u.searchParams.set('peer', `${me.id}.${m.n}`)
-            if (params.get('relay')) u.searchParams.set('relay', params.get('relay'))
+            const u = shareLink(`${me.id}.${m.n}`, await relayUrl(params))
             await navigator.clipboard.writeText(String(u))
             errorEl.textContent = ''
             alert(`Copied the link for ${m.name}:\n${u}`)
@@ -265,7 +263,7 @@ async function relaySection (me) {
   const saved = await setting('relay')
   const input = h('input', {
     value: saved ?? '', placeholder: `e.g. ${DEFAULT_RELAY} (empty: the default)`, size: 44,
-    title: 'Your relay\'s address: wss://host:port, or the https://host:port you open it at in the browser, or just host:port'
+    title: 'Your relay\'s address: host:port (a local IP address needs no certificate), or ws://, wss:// or https://host:port'
   })
   return [h('h2', {}, 'relay'),
     h('p', {}, input,
@@ -279,7 +277,7 @@ async function relaySection (me) {
         })
       }, 'save'),
       h('span.dim', {}, params.get('relay') ? ` this link uses ${params.get('relay')}` : ` in use: ${saved || DEFAULT_RELAY}`)),
-    h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js'),
+    h('p.dim', {}, 'Signaling only: machines find each other through it, then talk directly. Run your own: node relay.js (it prints a link to open)'),
     ...await exitSection(me)]
 }
 
