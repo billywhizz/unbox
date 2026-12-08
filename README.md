@@ -88,8 +88,10 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
   WebRTC faked), a relay that starts late.
 - `disks-test.js`: disks as their own objects: old machines converted, attach/detach rules, clone, export as a raw
   image (gzip), import.
-- `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js under Node (JSPI) with stand-ins for the
+- `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js and kernel.js under Node (JSPI) with stand-ins for the
   page: boot, leave state, suspend, resume in a second page, check the state (and with `--disk`, the disk).
+- `worker-test.js` (`npm run test:worker`, Node 26): kernel.js in a thread of its own: the page's thread stays free while
+  the guest is busy, network frames both ways, a flood of output waits for the terminal, ^C.
 - `exit-test.js` (`npm run test:exit`): a guest pings 8.8.8.8 through a real exit, the relay's (`--exit`) and a standalone
   one; needs root, Node 26.1+,
   node-datachannel, `ip` and `nft`, and skips without them.
@@ -99,7 +101,9 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 | file | what |
 |---|---|
 | `index.html`, `home.js` | landing page: identity, machines, allowed peers, relay |
-| `machine.html`, `machine.js` | one machine: the kernel's host (WASI, JSPI task switching, console, disk, network) |
+| `machine.html`, `machine.js` | one machine, the page's side: terminal, status bar, identity, knocks, network |
+| `kernel.js`, `kernel-worker.js` | the kernel's host, in a Web Worker: WASI, JSPI task switching, disk, suspend and resume |
+| `jit.js` | hot guest code compiled to wasm (`?jit=0` on a machine's link turns it off) |
 | `net-p2p.js` | the network: relay, knocks, WebRTC, WireGuard, ARP and routing for the guest |
 | `identity.js` | identity, backup, addresses, machines, disks (records), allow-list, settings (IndexedDB) |
 | `disks.js` | what's on a disk: usage, clone, export as a raw image, import |

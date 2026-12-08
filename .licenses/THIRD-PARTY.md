@@ -53,6 +53,6 @@ a ruler width of 0 means no scrollbar.
 
 ## The machine host
 
-`machine.js` implements the host side of unkernel's kernel interface (WASI preview 1 and the `unkernel` imports); it
+`kernel.js` implements the host side of unkernel's kernel interface (WASI preview 1 and the `unkernel` imports); it
 was written for unbox (ported from a host for the lo runtime), not copied. `jit.js` is a port of `js/core/jit.ts` from
 unkernel's JavaScript SDK, MIT, Copyright (C) 2026 Pooya Parsa ([unkernel-MIT.txt](unkernel-MIT.txt)).

@@ -1,4 +1,4 @@
-// Suspend and resume of a machine: the real machine.js, run under Node 26 (JSPI) with stand-ins for what a page has
+// Suspend and resume of a machine: the real machine.js and kernel.js, run under Node 26 (JSPI) with stand-ins for what a page has
 // and Node doesn't (an in-memory IndexedDB, a minimal document and location, fetch for this directory's files, the
 // xterm console). Boots a machine, leaves state behind (a file in /tmp, a background process, a shell variable),
 // suspends it (the page's suspend button), then loads machine.js again (a second page) to resume, and checks the
@@ -12,6 +12,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fakeIndexedDB } from './fake-idb.js'
+import { runKernel } from '../kernel.js'
 
 if (typeof WebAssembly.Suspending !== 'function') { console.log(`skipped: needs JSPI (Node 26), this is ${process.version}`); process.exit(0) }
 const DISK = process.argv.includes('--disk')
@@ -39,9 +40,17 @@ const status = element('log') // machine.js appends one line element per message
 const types = { '.wasm': 'application/wasm', '.cpio': 'application/octet-stream' }
 globalThis.fetch = async url => new Response(readFileSync(`${dir}${String(url).replace(/^\.?\//, '')}`), { headers: { 'content-type': types[extname(String(url))] ?? 'application/octet-stream' } })
 globalThis.indexedDB = fakeIndexedDB()
+// The kernel's worker, in this thread (it shares the in-memory IndexedDB): the real messages, over a MessageChannel.
+// tests/worker-test.js runs it in a thread of its own.
+globalThis.Worker = class {
+  constructor () { const { port1, port2 } = new MessageChannel(); this.port = port1; this.inner = port2; runKernel(port2) }
+  set onmessage (f) { this.port.onmessage = f }
+  postMessage (m, transfer) { this.port.postMessage(m, transfer) }
+  terminate () { this.port.close() }
+}
 let out = '', input = null
 const dec = new TextDecoder()
-globalThis.unkernelConsole = { write (b) { out += dec.decode(b, { stream: true }) }, attach (a) { input = a.input; a.resize(120, 40) }, focus () {} }
+globalThis.unkernelConsole = { write (b, drawn) { out += dec.decode(b, { stream: true }); drawn() }, attach (a) { input = a.input; a.resize(120, 40) }, focus () {} }
 
 const until = (cond, ms = 60000) => new Promise((resolve, reject) => {
   const t0 = Date.now()

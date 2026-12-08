@@ -15,7 +15,8 @@
     "test": "node tests/relay-test.js && node tests/gen-cert-test.js && node tests/serve-test.js && node tests/p2p-test.js && node tests/disks-test.js",
     "exit": "node exit.js",
     "test:exit": "node tests/exit-test.js",
-    "test:suspend": "node tests/suspend-test.js && node tests/suspend-test.js --disk"
+    "test:suspend": "node tests/suspend-test.js && node tests/suspend-test.js --disk",
+    "test:worker": "node tests/worker-test.js"
   },
   "optionalDependencies": {
     "node-datachannel": "^0.33.7"
