@@ -7,12 +7,13 @@ import { spawn } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
+import { createSocket } from 'node:dgram'
 import { normalizeRelay, shareLink, DEFAULT_RELAY } from '../identity.js'
 
 const dir = fileURLToPath(new URL('..', import.meta.url)) // the repository root
 const port = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
 const url = `ws://127.0.0.1:${port}/`
-const args = [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port)]
+const args = [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port), '--stun-port', String(port)] // UDP: the number is free there too
 const relay = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'inherit'] })
 let relayLog = ''
 relay.stdout.on('data', d => { relayLog += d })
@@ -118,6 +119,19 @@ try {
   }
   while (await a2.next(200).then(() => true, () => false)) delivered++
   check(limited > 0 && delivered >= 190 && delivered + limited === 260, `rate limit: ${delivered} delivered, ${limited} refused`)
+
+  // ---- STUN ----
+  const udp = createSocket('udp4')
+  await new Promise(resolve => udp.bind(0, '127.0.0.1', resolve))
+  const ask = m => new Promise(resolve => { const t = setTimeout(resolve, 300, null); udp.once('message', r => { clearTimeout(t); resolve(r) }); udp.send(m, port, '127.0.0.1') })
+  const binding = Buffer.concat([Buffer.from([0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]), Buffer.from('transaction!')])
+  const r = await ask(binding)
+  check(r?.length === 32 && r.readUInt16BE(0) === 0x0101 && r.subarray(4, 20).equals(binding.subarray(4)) &&
+    (r.readUInt16BE(26) ^ 0x2112) === udp.address().port && ((r.readUInt32BE(28) ^ 0x2112a442) >>> 0) === 0x7f000001, 'STUN: a binding request gets its own address and port back')
+  const bad = Buffer.from(binding); bad[4] = 0
+  udp.removeAllListeners('message')
+  check(await ask(bad) === null, 'STUN: anything else gets no answer')
+  udp.close()
 
   // ---- addresses and links ----
   check(relayLog.includes(`https://billywhizz.io/unbox/?relay=ws://localhost:${port}\n`), 'it prints a link that opens unbox with this relay')

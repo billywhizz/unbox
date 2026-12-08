@@ -106,7 +106,7 @@ class FakePeerConnection {
 
 if (isMainThread) {
   const port = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
-  const relay = spawn(process.execPath, [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const relay = spawn(process.execPath, [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port), '--stun-port', '0'], { stdio: ['ignore', 'pipe', 'inherit'] })
   let relayLog = ''
   relay.stdout.on('data', d => { relayLog += d })
   await new Promise((resolve, reject) => {
@@ -176,7 +176,7 @@ if (isMainThread) {
   const D = page('D', null, `ws://127.0.0.1:${port2}/`)
   const d = await D.next('up')
   check(d.connectMs < 2000, `D is up without its relay (connect() took ${d.connectMs} ms)`)
-  lateRelay = spawn(process.execPath, [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port2)], { stdio: 'ignore' })
+  lateRelay = spawn(process.execPath, [`${dir}relay.js`, '--host', '127.0.0.1', '--port', String(port2), '--stun-port', '0'], { stdio: 'ignore' })
   await D.next('relay-up')
   check(true, 'D connects once its relay starts (retried every 5 s)')
 
@@ -190,6 +190,12 @@ if (isMainThread) {
   globalThis.isSecureContext = true
   globalThis.indexedDB = fakeIndexedDB()
   globalThis.RTCPeerConnection = FakePeerConnection
+  // B takes its time over signatures, so A's WebRTC messages arrive while it still checks A's `accept` (as they do when a
+  // distant relay's messages come in one go): none may be lost
+  if (name === 'B') {
+    const { subtle } = globalThis.crypto, verify = subtle.verify.bind(subtle)
+    subtle.verify = async (...a) => { await new Promise(r => setTimeout(r, 150)); return verify(...a) }
+  }
 
   const { createIdentity, restoreIdentity, identity } = await import('../identity.js')
   const { connect } = await import('../net-p2p.js')

@@ -20,6 +20,7 @@
 //   ask({ addr, id, n, ip }) -> Promise<'allow' | 'block' | 'ignore'>   (the page's prompt)
 //   exit: an exit's address (exit.js): knocked on at start; every destination that isn't a connected peer goes to it,
 //         and what it sends back may come from any address.
+//   iceServers: STUN servers; none: the relay's own, if it has one (it tells a page its public address).
 //   relayExit: use the exit the relay announces (relay.js --exit), if no exit was given.
 //   policy: { allows(id, n), allow(id, n), block(id), isBlocked(id) }, the allow-list (default: identity.js's, in
 //         IndexedDB; exit.js passes its own).
@@ -47,8 +48,9 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   const byTunnel = new Map() // sanstun tunnel id -> peer
   const byIp = new Map()     // u32 address -> peer
   const wanted = new Set()   // addresses we knock on (and again after a failure)
-  const asking = new Set()   // addresses with a prompt open
+  const asking = new Set()   // addresses whose knock is being looked at (a prompt may be open)
   let ws = null, ready = false, closed = false, hinted = false
+  let ice = iceServers // given ones, else the relay's own STUN server (its welcome says if it has one)
   // The guest's MAC is ours to give (machine.js wasm_driver_net_init: 02:00 + its IPv4 address), so packets for it can
   // be delivered before it has sent anything (a freshly booted guest is silent until something wakes it).
   const guestMac = Uint8Array.from([0x02, 0x00, ...guestIp])
@@ -86,6 +88,8 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
           ws.send(JSON.stringify({ type: 'hello', id: me.id, machine: n, sig }))
         } else if (m.type === 'welcome') {
           ready = true
+          const host = new URL(relay).hostname
+          if (!iceServers.length) ice = Number.isInteger(m.stun) && !/^(localhost|127\..*)$/.test(host) ? [{ urls: `stun:${host}:${m.stun}` }] : []
           log(`relay ${relay}: connected${m.exit ? `, it has an exit (${short(m.exit)})` : ''}`)
           resolve()
           useRelayExit(m.exit, false) // knocked on by the loop below
@@ -125,33 +129,62 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     send(to, { t: 'knock', to, wg: myWg, ts, sig: await signText(me, `unbox-knock-1\n${addr}\n${to}\n${myWg}\n${ts}`) })
     log(`knocking on ${short(to)}`)
   }
+  // WebRTC messages can arrive while we still check the `accept` (or make the peer) they belong to: kept until that is done.
+  const held = new Map() // addr -> { users, messages }
+  async function holding (from, work) {
+    const h = held.get(from) ?? { users: 0, messages: [] }
+    held.set(from, h)
+    h.users++
+    try { await work() } finally {
+      if (--h.users === 0) {
+        held.delete(from)
+        for (const d of h.messages) await onSignal(peers.get(from), d)
+      }
+    }
+  }
   async function onMessage (from, d) {
     const f = parseAddr(from)
     if (!f || !d || typeof d !== 'object') return
     if (d.t === 'knock') {
       if (d.to !== addr || !/^[0-9a-f]{64}$/.test(d.wg) || !(Math.abs(Date.now() - d.ts) < KNOCK_MAX_AGE)) return
       if (!await verify(f.id, `unbox-knock-1\n${from}\n${addr}\n${d.wg}\n${d.ts}`, d.sig)) { log(`bad knock signature from ${short(from)}`); return }
-      if (await policy.isBlocked(f.id) || asking.has(from)) return
-      stats.knocks++
-      if (f.id !== me.id && !await policy.allows(f.id, n)) { // our own identity's machines are always allowed
-        asking.add(from)
-        let answer = 'ignore'
-        try { answer = await ask({ addr: from, id: f.id, n: f.n, ip: await addressOf(f.id, f.n) }) } finally { asking.delete(from) }
-        if (answer === 'block') { await policy.block(f.id); log(`blocked ${short(from)}`); return }
-        if (answer !== 'allow') return
-        await policy.allow(f.id, n)
-      }
+      if (asking.has(from)) return
+      asking.add(from) // until the answer is stored: of two knocks in a row only one may ask
+      try {
+        if (await policy.isBlocked(f.id)) return
+        stats.knocks++
+        if (f.id !== me.id && !await policy.allows(f.id, n)) { // our own identity's machines are always allowed
+          const answer = await ask({ addr: from, id: f.id, n: f.n, ip: await addressOf(f.id, f.n) })
+          if (answer === 'block') { await policy.block(f.id); log(`blocked ${short(from)}`); return }
+          if (answer !== 'allow') return
+          await policy.allow(f.id, n)
+        }
+      } finally { asking.delete(from) }
       const ts = Date.now()
-      send(from, { t: 'accept', to: from, wg: myWg, ts, sig: await signText(me, `unbox-accept-1\n${addr}\n${from}\n${myWg}\n${ts}`) })
-      addPeer(from, f, d.wg)
+      const sig = await signText(me, `unbox-accept-1\n${addr}\n${from}\n${myWg}\n${ts}`)
+      await holding(from, async () => {
+        send(from, { t: 'accept', to: from, wg: myWg, ts, sig })
+        await addPeer(from, f, d.wg)
+      })
     } else if (d.t === 'accept') {
       if (d.to !== addr || !wanted.has(from) || !/^[0-9a-f]{64}$/.test(d.wg) || !(Math.abs(Date.now() - d.ts) < KNOCK_MAX_AGE)) return
-      if (!await verify(f.id, `unbox-accept-1\n${from}\n${addr}\n${d.wg}\n${d.ts}`, d.sig)) { log(`bad accept signature from ${short(from)}`); return }
-      addPeer(from, f, d.wg)
-    } else if (d.t === 'signal') onSignal(peers.get(from), d)
+      await holding(from, async () => {
+        if (!await verify(f.id, `unbox-accept-1\n${from}\n${addr}\n${d.wg}\n${d.ts}`, d.sig)) { log(`bad accept signature from ${short(from)}`); return }
+        await addPeer(from, f, d.wg)
+      })
+    } else if (d.t === 'signal') {
+      const h = held.get(from)
+      if (!h) onSignal(peers.get(from), d)
+      else if (h.messages.length < 100) h.messages.push(d)
+    }
   }
 
   // ---- per peer: tunnel + WebRTC ----
+  // what a candidate address is, for the log
+  const kind = c => {
+    const m = /^(?:candidate:)?\S+ \d+ (\w+) \d+ (\S+) \d+ typ (\w+)/.exec(c.candidate ?? '')
+    return !m ? 'unknown' : m[3] === 'host' ? (m[2].endsWith('.local') ? 'local (hidden name)' : 'local') : m[3] === 'srflx' ? 'public (STUN)' : m[3]
+  }
   const adding = new Map() // addr -> wg key of an addPeer still in progress
   async function addPeer (a, { id, n: pn }, wg) {
     // both sides knocked, or a knock came twice: set up once per session (calls can overlap across the await below)
@@ -167,15 +200,16 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     u8().set(unhex(wg), b.key)
     const tunnel = x.st_tunnel_new(s.iface, b.key, 0, 0, now(), b.err)
     if (!tunnel) { log(`sanstun: tunnel_new for ${short(a)} failed`); return }
-    const p = { addr: a, ip: pip, wg, tunnel, pc: null, dc: null, open: false, established: false, queue: [], pending: [], offerer: myWg < wg }
+    const p = { addr: a, ip: pip, wg, tunnel, pc: null, dc: null, open: false, established: false, queue: [], pending: [], offerer: myWg < wg, ours: new Set(), theirs: new Set() }
     peers.set(a, p)
     byTunnel.set(x.st_tunnel_id(tunnel), p)
     byIp.set(ipnum(pip), p)
-    p.pc = new RTCPeerConnection({ iceServers })
-    p.pc.onicecandidate = e => { if (e.candidate) send(a, { t: 'signal', candidate: e.candidate.toJSON() }) }
+    p.pc = new RTCPeerConnection({ iceServers: ice })
+    p.pc.onicecandidate = e => { if (e.candidate) { const c = e.candidate.toJSON(); p.ours.add(kind(c)); send(a, { t: 'signal', candidate: c }) } }
     p.pc.onconnectionstatechange = () => {
       const st = p.pc.connectionState
-      log(`${short(a)} (${pip}): ${st}`)
+      const kinds = s => [...s].join(', ') || 'none'
+      log(`${short(a)} (${pip}): ${st}${st === 'failed' ? ` (no direct path between the two networks; addresses tried, ours: ${kinds(p.ours)}; theirs: ${kinds(p.theirs)})` : ''}`)
       if ((st === 'failed' || st === 'closed') && peers.get(a) === p) {
         removePeer(p, st)
         if (wanted.has(a)) retry(a)
@@ -214,6 +248,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
           send(p.addr, { t: 'signal', sdp: p.pc.localDescription.toJSON() })
         }
       } else if (d.candidate) {
+        p.theirs.add(kind(d.candidate))
         if (p.pc.remoteDescription) await p.pc.addIceCandidate(d.candidate)
         else p.pending.push(d.candidate)
       }

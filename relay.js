@@ -1,6 +1,7 @@
 // unbox relay: a dumb, open signaling relay. Zero dependencies: plain `node`.
 //
 //   node relay.js [--host 0.0.0.0] [--port 4000] [--cert cert.pem --key key.pem] [--site https://billywhizz.io/unbox/]
+//                 [--stun-port 3478]
 //                 [--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key exit-key.pem] [--exit-tun unbox0]
 //                         [--exit-stun stun:HOST:PORT]]
 //
@@ -15,6 +16,10 @@
 // localhost and to private IP addresses, after asking. A relay for everyone needs a certificate. GET / answers a one-line
 // status (a health check); every other use is a WebSocket upgrade.
 //
+// It is a STUN server too (RFC 8489, UDP, --stun-port; 0: not): it answers a packet with the address it came from, which is how a
+// browser behind a router learns its public address. Two machines on different networks need that to connect. The welcome
+// names the port, and pages use it by themselves. Open that UDP port in the firewall as well.
+//
 // What it does: lets browser tabs find each other. A tab proves it holds an Ed25519 identity key, gets an address
 // `<identity>.<machine>`, and can then send small JSON messages to any other connected address. That is all: the
 // relay stores nothing, keeps no peer list anyone can read, and never sees machine traffic (that goes peer to peer
@@ -27,7 +32,7 @@
 //            id: the raw Ed25519 public key, base64url (43 chars; the JWK "x"); M: 0..15;
 //            sig: Ed25519 over the UTF-8 text "unbox-relay-1\n<host>\n<nonce>", <host> being the relay URL's host
 //            (host[:port], as the Host header carries it), so a signature for one relay is no use at another.
-//   relay -> {"type":"welcome","addr":"<identity>.<M>"[,"exit":"<the exit's address>" with --exit]}
+//   relay -> {"type":"welcome","addr":"<identity>.<M>"[,"stun":<UDP port>][,"exit":"<the exit's address>" with --exit]}
 //            (tabs already connected when the exit comes up get {"type":"exit","exit":"<address>"})
 //            An address already connected is taken over: the old connection is closed (1000, "replaced").
 //   tab   -> {"type":"send","to":"<addr>","data":<any JSON>[,"ref":<any>]}
@@ -39,6 +44,8 @@
 //
 // Limits (constants below): messages up to 16 KiB, a token bucket per connection, connections per IP address and in
 // total, 10 s to say hello, a ping every 30 s and a close after 75 s of silence.
+import { createSocket } from 'node:dgram'
+import { isIPv4 } from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { readFileSync } from 'node:fs'
@@ -53,9 +60,9 @@ const HELLO_TIMEOUT = 10000, PING_EVERY = 30000, DEAD_AFTER = 75000 // ms
 const MACHINES = 16
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
-const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] [--site URL] ' +
+const usage = 'usage: node relay.js [--host ADDR] [--port N] [--cert FILE --key FILE] [--site URL] [--stun-port N] ' +
   '[--exit (--exit-allow ID[,ID...] | --exit-allow-any) [--exit-key FILE] [--exit-tun NAME] [--exit-stun URL]]'
-const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, site: 'https://billywhizz.io/unbox/', exit: false, 'exit-allow': '', 'exit-allow-any': false,
+const opts = { host: '0.0.0.0', port: '4000', cert: null, key: null, site: 'https://billywhizz.io/unbox/', 'stun-port': '3478', exit: false, 'exit-allow': '', 'exit-allow-any': false,
   'exit-key': 'exit-key.pem', 'exit-tun': 'unbox0', 'exit-stun': null }
 const flags = new Set(['exit', 'exit-allow-any'])
 const argv = process.argv.slice(2)
@@ -67,6 +74,8 @@ for (let i = 0; i < argv.length; i++) {
 }
 const port = Number(opts.port)
 if (!Number.isInteger(port) || port < 0 || port > 65535 || !opts.cert !== !opts.key) { console.error(usage); process.exit(1) }
+const stunPort = Number(opts['stun-port'])
+if (!Number.isInteger(stunPort) || stunPort < 0 || stunPort > 65535) { console.error(usage); process.exit(1) }
 const tls = !!opts.cert
 
 const log = msg => console.log(`${new Date().toISOString()} ${msg}`)
@@ -224,7 +233,7 @@ function hello (c, m) {
   if (old) close(old, 1000, 'replaced')
   c.addr = addr
   peers.set(addr, c)
-  sendJSON(c, exitAddr ? { type: 'welcome', addr, exit: exitAddr } : { type: 'welcome', addr })
+  sendJSON(c, { type: 'welcome', addr, ...(stunUp && { stun: stunPort }), ...(exitAddr && { exit: exitAddr }) })
   log(`${short(addr)} joined; ${peers.size} connected`)
 }
 
@@ -269,6 +278,36 @@ function reachableAt (address) {
     .flatMap(([, addresses]) => addresses).filter(i => i.family === 'IPv4' && !i.internal).map(i => i.address)
   const ips = (address === '0.0.0.0' || address === '::' ? own : [address]).filter(ip => /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(ip))
   return [...(own.includes(address) ? [] : [local]), ...ips.map(ip => ['on your network', ip])]
+}
+
+// ---- STUN: a binding request is answered with the address it came from ----
+const STUN_COOKIE = 0x2112a442
+const STUN_RATE = 50 // answers per second and address (answers are a little bigger than requests, and the sender can be forged)
+let stunUp = false
+if (stunPort) {
+  const stun = createSocket(opts.host.includes(':') ? 'udp6' : 'udp4')
+  let answered = new Map()
+  setInterval(() => { answered = new Map() }, 1000).unref()
+  stun.on('message', (m, from) => {
+    if (m.length < 20 || m.readUInt16BE(0) !== 0x0001 || m.readUInt16BE(2) !== m.length - 20 || m.readUInt32BE(4) !== STUN_COOKIE) return
+    const n = answered.get(from.address) ?? 0
+    if (n >= STUN_RATE || answered.size > 50000) return
+    answered.set(from.address, n + 1)
+    const ip = from.address.replace(/^::ffff:/, '')
+    if (!isIPv4(ip)) return // the relay's socket is IPv4 unless --host says otherwise
+    const r = Buffer.alloc(32)
+    r.writeUInt16BE(0x0101, 0) // binding success
+    r.writeUInt16BE(12, 2)
+    m.copy(r, 4, 4, 20) // cookie and transaction id
+    r.writeUInt16BE(0x0020, 20) // XOR-MAPPED-ADDRESS, 8 bytes: 0, family, port, address
+    r.writeUInt16BE(8, 22)
+    r[25] = 1
+    r.writeUInt16BE(from.port ^ (STUN_COOKIE >>> 16), 26)
+    r.writeUInt32BE((Buffer.from(ip.split('.').map(Number)).readUInt32BE(0) ^ STUN_COOKIE) >>> 0, 28)
+    stun.send(r, from.port, from.address, () => {})
+  })
+  stun.on('error', e => { log(`STUN on UDP port ${stunPort}: ${e.message}${stunUp ? '' : ': going on without'}`); if (!stunUp) stun.close() })
+  stun.bind(stunPort, opts.host, () => { stunUp = true; log(`STUN on UDP port ${stunPort}`) })
 }
 
 // ---- --exit: exit.js in this process, connected over a loopback-only plain listener (no certificate needed) ----

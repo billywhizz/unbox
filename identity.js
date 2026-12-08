@@ -19,7 +19,7 @@
 export const GATEWAY = '10.0.0.1'
 export const MACHINES = 16
 // The relay a page uses unless the landing page or ?relay= says otherwise. Running your own: change this line.
-export const DEFAULT_RELAY = 'wss://fire.billywhizz.io:4000/'
+export const DEFAULT_RELAY = 'wss://unkernel.billywhizz.io:4000/'
 
 const enc = new TextEncoder()
 export const b64url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')

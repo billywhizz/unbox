@@ -52,11 +52,14 @@ IP addresses and `.local` names.
 ### A relay for everyone
 
 Beyond your own network the relay needs a name and a certificate browsers trust (Let's Encrypt, for example), and a port
-they can reach:
+they can reach: TCP 4000, and UDP 3478 for STUN, which tells browsers behind a router their public address:
 
 ```sh
-node relay.js --cert fullchain.pem --key privkey.pem      # wss:// on port 4000
+node relay.js --cert fullchain.pem --key privkey.pem      # wss:// on port 4000, STUN on UDP 3478
 ```
+
+Most home and office networks can then connect directly. Some (both sides behind strict NAT) can't: there is no TURN server to
+carry their traffic.
 
 `node gen-cert.js relay.example.com` makes a self-signed `cert.pem` and `key.pem` for testing (each browser has to be told to
 trust `cert.pem`).
