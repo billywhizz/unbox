@@ -11,15 +11,15 @@ unbox's code under their own licences, listed here with the notices those licenc
 The Linux kernel compiled to WebAssembly by [unkernel](https://github.com/pithings/unkernel), with its aarch64 CPU
 emulator (kwemu) for user space.
 
-- **Linux 7.3.4**, GPL-2.0 ([GPL-2.0.txt](GPL-2.0.txt)), plus unkernel's patches (`kernel/patches/linux`, whose
+- **Linux 7.3.8**, GPL-2.0 ([GPL-2.0.txt](GPL-2.0.txt)), plus unkernel's patches (`kernel/patches/linux`, whose
   `arch/wasm` grew from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin), GPL-2.0-only.
 - **kwemu** and unkernel's other kernel-side code: GPL-2.0-or-later, Copyright (C) 2026 Pooya Parsa.
-- **Corresponding source**: unkernel at tag `v0.2.0-261127-3b71fa5` (commit
-  `3b71fa5637821e8db851a5cd63a7899c9eefe0c3`), which pins the Linux source and its patches and builds the kernel
+- **Corresponding source**: unkernel at tag `v0.3.0-261207-8a09fc1` (commit
+  `8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f`), which pins the Linux source and its patches and builds the kernel
   with `kernel/build.sh`, configured with its `kw_defconfig` plus our fragment [kernel-kw_joos.config](kernel-kw_joos.config)
   (passed as `KW_EXTRA_FRAGS`). The built module was then stripped of unkernel's bundled initramfs and of exports this
   host doesn't use, and run through binaryen's `wasm-opt --remove-unused-module-elements`; no code was changed by hand.
-  Banner: `Linux version 7.3.4+ ... #2f76e254000d`.
+  Banner: `Linux version 7.3.8+ ... #8fe105c52161`.
 
 ## `initrd.cpio`: the initramfs
 
@@ -54,5 +54,5 @@ a ruler width of 0 means no scrollbar.
 ## The machine host
 
 `machine.js` implements the host side of unkernel's kernel interface (WASI preview 1 and the `unkernel` imports); it
-was written for unbox (ported from a host for the lo runtime), not copied. unkernel's own JavaScript SDK and page are
-MIT ([unkernel-MIT.txt](unkernel-MIT.txt)), for reference.
+was written for unbox (ported from a host for the lo runtime), not copied. `jit.js` is a port of `js/core/jit.ts` from
+unkernel's JavaScript SDK, MIT, Copyright (C) 2026 Pooya Parsa ([unkernel-MIT.txt](unkernel-MIT.txt)).

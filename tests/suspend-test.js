@@ -4,7 +4,7 @@
 // suspends it (the page's suspend button), then loads machine.js again (a second page) to resume, and checks the
 // state is all there and the machine still works.
 //
-//   node tests/suspend-test.js [--disk [--export FILE]]   (--disk: the machine has a 16M disk, written before the
+//   node tests/suspend-test.js [--no-jit] [--disk [--export FILE]]   (--no-jit: with ?jit=0; --disk: the machine has a 16M disk, written before the
 //        suspend; --export: afterwards the disk is downloaded as the landing page does, a gzipped raw image, to FILE)
 //
 // Skips (exit 0) on Node without JSPI (WebAssembly.Suspending: Node 26).
@@ -15,6 +15,7 @@ import { fakeIndexedDB } from './fake-idb.js'
 
 if (typeof WebAssembly.Suspending !== 'function') { console.log(`skipped: needs JSPI (Node 26), this is ${process.version}`); process.exit(0) }
 const DISK = process.argv.includes('--disk')
+const JIT = !process.argv.includes('--no-jit')
 const dir = fileURLToPath(new URL('..', import.meta.url))
 let passed = 0
 const check = (cond, what) => {
@@ -27,14 +28,14 @@ setTimeout(() => check(false, 'timed out'), 120000).unref()
 globalThis.window = globalThis
 globalThis.addEventListener = () => {}
 globalThis.isSecureContext = true
-globalThis.location = { search: '?n=0&relay=ws://127.0.0.1:9/', href: 'http://localhost/machine.html', replace (u) { throw new Error(`redirected to ${u}`) } }
+globalThis.location = { search: `?n=0&relay=ws://127.0.0.1:9/${JIT ? '' : '&jit=0'}`, href: 'http://localhost/machine.html', replace (u) { throw new Error(`redirected to ${u}`) } }
 const elements = new Map()
 const element = id => {
-  if (!elements.has(id)) elements.set(id, { id, textContent: '', hidden: true, disabled: false, value: '', onclick: null, addEventListener () {}, append () {}, remove () {} })
+  if (!elements.has(id)) elements.set(id, { id, textContent: '', hidden: true, disabled: false, value: '', onclick: null, addEventListener () {}, append (...kids) { for (const k of kids) this.textContent += `${k.textContent ?? k}\n` }, remove () {} })
   return elements.get(id)
 }
 globalThis.document = { getElementById: element, createElement: () => element(`new-${elements.size}`), body: { append () {} }, title: '' }
-const status = element('status')
+const status = element('log') // machine.js appends one line element per message
 const types = { '.wasm': 'application/wasm', '.cpio': 'application/octet-stream' }
 globalThis.fetch = async url => new Response(readFileSync(`${dir}${String(url).replace(/^\.?\//, '')}`), { headers: { 'content-type': types[extname(String(url))] ?? 'application/octet-stream' } })
 globalThis.indexedDB = fakeIndexedDB()
@@ -59,11 +60,16 @@ await until(() => /# $/.test(out))
 check(true, `booted to a shell${DISK ? ' (disk formatted and mounted on /root)' : ''}`)
 await type('echo state-$((6*7)) > /tmp/state; X=kept; sleep 1000 & echo pid=$!', /pid=\d+/)
 const pid = /pid=(\d+)/.exec(out)[1]
+// a loop hot enough for the JIT (jit.js): compiled before the suspend, and again after the resume
+const HOT = 'i=0; s=0; while [ $i -lt 20000 ]; do i=$((i+1)); s=$((s+i*3)); done; echo sum=$s'
+await type(HOT, /sum=600030000/)
 if (DISK) await type('echo on-disk > /root/file; sync; echo synced', /\nsynced/)
 element('suspend').onclick()
 await until(() => /suspended \(/.test(status.textContent))
 const copied = /suspend: ([\d.]+) of ([\d.]+) MiB copied/.exec(status.textContent)
 check(copied, `suspended: ${copied?.[1]} of ${copied?.[2]} MiB copied`)
+const jit = /jit: (\d+) compiled .* (\d+) failed/.exec(status.textContent)
+check(JIT ? jit && Number(jit[1]) > 10 && jit[2] === '0' : !jit, JIT ? `the JIT compiled the hot loop (${jit?.[0]})` : 'no JIT with ?jit=0')
 
 // ---- page 2: resume ----
 const before = out.length
@@ -77,6 +83,7 @@ const after = out.slice(before)
 check(/state-42/.test(after) && /X=kept/.test(after), 'the file in /tmp and the shell variable survived')
 check(/sleeper-alive/.test(after), `the background process (pid ${pid}) survived`)
 if (DISK) { await type('cat /root/file', /on-disk/); check(true, 'the disk is as it was') }
+await type(HOT, /sum=600030000/)
 await type('echo $((1+1))works', /2works/)
 check(true, 'the resumed machine runs commands')
 const at = process.argv.indexOf('--export')

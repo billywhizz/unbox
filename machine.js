@@ -10,6 +10,7 @@
 // (wasm_driver_console_size: rows << 16 | cols; the foreground process gets SIGWINCH).
 import { identity, machine as machineRecord, disk as diskRecord, relayUrl, setting, parseAddr, snapshotDb, MACHINES, short } from './identity.js'
 import { openDisk } from './disks.js'
+import { createJit } from './jit.js'
 
 const ext = globalThis.unkernelConsole
 // ---- the status bar (one line) and the log overlay ----
@@ -269,6 +270,7 @@ let exited = false, switches = 0, firstOutput = false
 function finish (code, why) {
   if (exited) return
   exited = true
+  if (jit?.stats.compiled) mark(jit.summary())
   setState('st-exit', `stopped (exit ${code})`)
   mark(`exit ${code} (${why}), ${switches} task switches`)
   if (disk) {
@@ -441,6 +443,9 @@ function dropStack (task) { const r = resumers.get(task); if (!r) return; resume
 function onTrap (e) { if (e === STACK_DROPPED) return; finish(254, `trap: ${e?.stack ?? e}\n${stderrText}`) }
 let retFromFork = null
 
+// hot guest code compiled to wasm (jit.js); ?jit=0: off
+const jit = params.get('jit') === '0' ? null : createJit({ memory, memory64: memImport.memory64, shared: memImport.shared, log: mark })
+
 const unkernel = {
   wasm_switch_to: new WebAssembly.Suspending((prev, next, isNew, prevDead) => {
     if (exited) return never()
@@ -460,7 +465,7 @@ const unkernel = {
   wasm_snapshot_point: (result, blocker, freeMap, freeBits) => snapshotPoint(result, Number(blocker), Number(freeMap), Number(freeBits)),
   wasm_dump_stacktrace (buf) { u8[Number(buf)] = 0 },
   wasm_driver_console_size: () => consoleSize,
-  kw_host_jit_caps: () => 0,
+  ...jit?.imports ?? { kw_host_jit_caps: () => 0 }, // without: kwemu interprets everything
 }
 // kwnet (?net=): net_init(mac), net_send(buf, len), net_rx_len(), net_recv(buf, max), as in the lo host.
 // Pointers and lengths may come as BigInt (i64), and an i64 result must be one.
@@ -658,6 +663,7 @@ function snapshotPoint (result, blocker, freeMap, freeBits) {
   }
   flush(pages)
   const header = { version: 1, banner: kernelBanner(), memoryBytes: size, monotonicNs: monoNs(), saved: new Date().toISOString() }
+  if (jit?.stats.compiled) mark(jit.summary())
   suspended = true
   exited = true // the guest stops at its next wait
   const mib = n => (n / 1048576).toFixed(1)
@@ -709,6 +715,7 @@ const saved = await loadSnapshot().catch(e => { mark(`resume: could not read the
 const instance = await WebAssembly.instantiate(module, { env: { memory }, unkernel, wasi_snapshot_preview1: wasi })
 const ex = instance.exports
 irqAddr = Number(ex.wasm_host_irqs.value)
+jit?.attach(ex)
 retFromFork = WebAssembly.promising(ex.ret_from_fork)
 const resumed = saved && restoreSnapshot(saved)
 if (resumed) {
