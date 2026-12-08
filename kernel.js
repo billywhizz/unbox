@@ -5,16 +5,21 @@
 // the file "initrd"), JSPI task switching, the JIT (jit.js), the kwblk disk (IndexedDB), suspend and resume, and the
 // kernel's end of the kwnet network device. The network itself (WebRTC) and the terminal are the page's.
 //
+// With several CPUs (cpus > 1) it runs the SMP kernel, kernel-smp.wasm, on a shared memory (the page must be cross-origin
+// isolated: sw.js). This is then CPU 0, which has every device; the kernel starts the others through wasm_cpu_start, each
+// in a worker of its own (cpu.js). They stop with this worker.
+//
 // runKernel(port): port is the worker's global scope, or any MessagePort (the tests). Messages, { t, ... }:
-//   from the page  boot { n, name, mem, disk (its record or null), cmdline, append, jit }   first, once
+//   from the page  boot { n, name, mem, cpus, disk (its record or null), cmdline, append, jit }   first, once
 //                  net { net: { ip, gw } | null }   the guest's network, when the page knows (the boot waits for it)
 //                  frame { f }   an Ethernet frame for the guest
 //                  input { s }, size { cols, rows }   the terminal's
-//                  shown { n }   the terminal has drawn n bytes of output
+//                  shown { n }   the terminal has drawn n bytes of output (one CPU; else console.js)
 //                  suspend, hidden   the suspend button; the tab is hidden or closing
 //   to the page    log { text, at }   a line for the log (at: ms since the epoch)
 //                  state { cls, what }   the status light
-//                  out { bytes }, frame { f }   console output; an Ethernet frame from the guest
+//                  out { seq, bytes }, frame { f }   console output (console.js); an Ethernet frame from the guest
+//                  con { con }, cpu { port }   several CPUs: the console's shared state; another CPU, which sends its `out` there
 //                  disk   there was disk activity
 //                  started   the kernel runs (it can be suspended)
 //                  suspended { saved }, suspend-failed
@@ -22,6 +27,9 @@
 import { snapshotDb } from './identity.js'
 import { openDisk } from './disks.js'
 import { createJit } from './jit.js'
+import { consoleState, consoleWriter, shown } from './console.js'
+
+export const MAX_CPUS = 16 // NR_CPUS of kernel-smp.wasm
 
 export function runKernel (port) {
   const early = [] // messages before boot (none expected) and until the handlers exist
@@ -35,7 +43,7 @@ export function runKernel (port) {
   }
 }
 
-async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit: useJit }, early) {
+async function run (port, { n: N, name, mem, cpus = 1, disk: diskRec, cmdline, append, jit: useJit }, early) {
   const post = (m, transfer = []) => port.postMessage(m, transfer)
   const t0 = performance.now()
   const mark = text => post({ t: 'log', text, at: performance.timeOrigin + performance.now() })
@@ -47,8 +55,8 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   const IRQ_CONSOLE = 1, IRQ_NET = 2
   const decoder = new TextDecoder(), encoder = new TextEncoder()
   let exited = false
-  let dv = null, irqAddr = 0 // set once the kernel is instantiated
-  function raise (bit) { if (irqAddr) dv.setUint32(irqAddr, dv.getUint32(irqAddr, true) | (1 << bit), true) }
+  let dv = null, i32 = null, irqAddr = 0 // set once the kernel is instantiated
+  function raise (bit) { if (irqAddr) { Atomics.or(i32, irqAddr >> 2, 1 << bit); Atomics.notify(i32, irqAddr >> 2) } } // other CPUs set bits too
   let idleWake = null
   function wake () { const w = idleWake; idleWake = null; if (w) w() }
   const input = [] // bytes typed
@@ -56,10 +64,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   let consoleSize = 0
   const rxq = [] // frames for the guest it hasn't taken yet
   const rxStats = { dropped: 0 }
-  // Console output goes to the page as it comes; the page answers when the terminal has drawn it. More than UNSHOWN_MAX
-  // bytes on their way: the guest waits (sched_yield), so `yes` can't fill the page's memory.
-  const UNSHOWN_MAX = 256 * 1024
-  let unshown = 0, onShown = null
+  let con = null, out = null // the console: set below, when the number of CPUs is certain
   let net = null, resolveNet
   const netReady = new Promise(resolve => { resolveNet = resolve })
   const on = {
@@ -72,7 +77,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
       consoleSize = size
       raise(IRQ_CONSOLE); wake()
     },
-    shown: m => { unshown -= m.n; if (unshown <= UNSHOWN_MAX && onShown) { const r = onShown; onShown = null; r() } },
+    shown: m => shown(con, m.n),
     suspend: () => {}, hidden: () => {} // set below
   }
   port.onmessage = e => on[e.data.t]?.(e.data)
@@ -86,18 +91,46 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   let lastDisk = 0
   function diskActivity () { const now = performance.now(); if (now - lastDisk > 150) { lastDisk = now; post({ t: 'disk' }) } }
 
+  // ---- IndexedDB, and the snapshot of a suspended machine (see suspend / resume) ----
+  const idb = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error) })
+  const txDone = t => new Promise((resolve, reject) => { t.oncomplete = () => resolve(); t.onerror = t.onabort = () => reject(t.error) })
+  const openSnapshots = () => {
+    const r = indexedDB.open(snapshotDb(N), 1)
+    r.onupgradeneeded = () => r.result.createObjectStore('state')
+    return idb(r)
+  }
+  async function loadSnapshot () {
+    const names = (await indexedDB.databases?.()) ?? []
+    if (!names.some(d => d.name === snapshotDb(N))) return null
+    const db = await openSnapshots()
+    const s = await idb(db.transaction('state').objectStore('state').get('snapshot'))
+    db.close()
+    return s ?? null
+  }
+  async function forgetSnapshot () { await idb(indexedDB.deleteDatabase(snapshotDb(N))) }
+  const saved = await loadSnapshot().catch(e => { mark(`resume: could not read the snapshot (${e}): booting`); return null })
+  // A suspended machine goes on with the CPUs it had. Without shared memory several can't run: then don't start (booting
+  // would discard what was saved).
+  if (saved) cpus = saved.header.cpus ?? 1
+  cpus = Math.max(1, Math.min(cpus, MAX_CPUS))
+  if (cpus > 1 && typeof SharedArrayBuffer !== 'function') fail(`${name} was suspended with ${cpus} CPUs, and this page can't run more than one now (it isn't cross-origin isolated): reload it, or open it in the browser window it was suspended in. Its saved state is kept.`)
+  const smp = cpus > 1
+  con = consoleState(smp)
+  out = consoleWriter(con, post)
+  if (smp) post({ t: 'con', con })
+
   // ---- memory, before the compile ----
   // Allocated first: after a streaming compile Chrome failed it with "WebAssembly.Memory(): could not allocate
   // memory" (a 32-bit wasm memory reserves GiBs of address space for its guards, and the tab's budget is limited).
   const pages = mem * 16
   function newMemory (memory64) {
-    const desc = memory64 ? { initial: BigInt(pages), maximum: BigInt(pages), address: 'i64' } : { initial: pages, maximum: pages }
+    const desc = memory64 ? { initial: BigInt(pages), maximum: BigInt(pages), address: 'i64', shared: smp } : { initial: pages, maximum: pages, shared: smp }
     try { return new WebAssembly.Memory(desc) } catch (e) { mark(`memory allocation failed once: ${e.message}`); return null }
   }
   let memory = newMemory(false)
   if (!memory) { await new Promise(r => setTimeout(r, 0)); memory = newMemory(false) }
   if (!memory) fail('could not allocate the guest memory')
-  mark(`${name}: memory allocated (${mem} MiB)`)
+  mark(`${name}: memory allocated (${mem} MiB${smp ? `, shared by ${cpus} CPUs` : ''})`)
 
   // ---- disk: the disk attached to this machine (landing page), kept in IndexedDB ----
   // One kwblk disk (wda, mounted on /root by joos init; joos_disk_format=1 formats a blank one on first boot), in the
@@ -105,8 +138,6 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   // all-zero one is deleted), store `meta` ({ size, created }). The size is fixed when the disk is made.
   const CHUNK = 65536
   let disk = null // { db, size, cache: Map<index, Uint8Array>, dirty: Set<index>, stats }
-  const idb = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error) })
-  const txDone = t => new Promise((resolve, reject) => { t.oncomplete = () => resolve(); t.onerror = t.onabort = () => reject(t.error) })
   const diskReady = diskRec && (async () => {
     const db = await openDisk(diskRec)
     const meta = await idb(db.transaction('meta').objectStore('meta').get('disk'))
@@ -118,8 +149,11 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   // ---- load ----
   // compileStreaming on a cacheable response: Chrome keeps the module's optimized code in its code cache, keyed on the
   // HTTP cache entry, once enough of it has tiered up (a few seconds after a load).
-  const [kernelResp, initrdResp] = await Promise.all([fetch('kernel.wasm'), fetch('initrd.cpio')])
-  if (!kernelResp.ok || !initrdResp.ok) fail(`fetch failed: kernel.wasm ${kernelResp.status}, initrd.cpio ${initrdResp.status}`)
+  // The initrd is checked with the server each time (304 if it's the same): its init has to know what this file puts on the
+  // kernel command line, and an old one from the browser's cache may not (2026-12-08: it powered off at once).
+  const KERNEL = smp ? 'kernel-smp.wasm' : 'kernel.wasm'
+  const [kernelResp, initrdResp] = await Promise.all([fetch(KERNEL), fetch('initrd.cpio', { cache: 'no-cache' })])
+  if (!kernelResp.ok || !initrdResp.ok) fail(`fetch failed: ${KERNEL} ${kernelResp.status}, initrd.cpio ${initrdResp.status}`)
   const kernelCopy = kernelResp.clone() // the import types are read from the bytes
   const [module, bytes, initrd] = await Promise.all([
     WebAssembly.compileStreaming(kernelResp),
@@ -185,19 +219,20 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
     CMDLINE = appendArg(CMDLINE, 'joos_disk=wda joos_disk_format=1')
   }
 
+  // joos init sets the console to 200x50 unless told its size (after that, resizes reach the guest by themselves)
+  if (consoleSize) CMDLINE = appendArg(CMDLINE, `joos_winsize=${consoleSize & 0xffff}x${consoleSize >>> 16}`)
+
   if (memImport.memory64) { memory = newMemory(true); if (!memory) fail('could not allocate a memory64 guest memory') }
   const u8 = new Uint8Array(memory.buffer)
   dv = new DataView(memory.buffer)
+  i32 = new Int32Array(memory.buffer)
 
-  function consoleWrite (p, len) {
-    const bytes = u8.slice(p, p + len)
-    unshown += len
-    post({ t: 'out', bytes }, [bytes.buffer])
-  }
-  let switches = 0, firstOutput = false
+  let switches = 0, firstOutput = false, ex = null // ex: the kernel's exports
+  const finishCode = code => finish(code, ['power off', 'halt', 'restart'][code] ?? (code === 253 ? `panic: ${stderrText}` : 'proc_exit'))
   function finish (code, why) {
     if (exited) return
     exited = true
+    for (const w of workers) w.terminate()
     if (jit?.stats.compiled) mark(jit.summary())
     state('st-exit', `stopped (exit ${code})`)
     mark(`exit ${code} (${why}), ${switches} task switches`)
@@ -217,6 +252,8 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
     [3, { type: 'dir', name: encoder.encode('/'), files: new Map([['initrd', initrd]]) }]])
   let stderrText = ''
   let monoOffset = 0 // a resumed machine's monotonic clock continues from the snapshot
+  // ns since epoch() (ms, on the clock that every worker shares)
+  const epoch = () => performance.timeOrigin + t0 - monoOffset / 1e6
   const monoNs = () => Math.round((performance.now() - t0) * 1e6) + monoOffset
   const clockNs = id => id === 0 ? Date.now() * 1e6 : monoNs()
   function * iovecs (iovs, n) { for (let i = 0; i < n; i++) yield [dv.getUint32(iovs + 8 * i, true), dv.getUint32(iovs + 8 * i + 4, true)] }
@@ -264,8 +301,8 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
       let total = 0
       for (const [p, len] of iovecs(iovs >>> 0, n)) {
         if (!len) continue
-        if (fd === 1) { if (!firstOutput) { firstOutput = true; mark('first console byte'); state('st-run', 'running') } consoleWrite(p, len) }
-        else if (fd === 2) stderrText = (stderrText + decoder.decode(u8.subarray(p, p + len))).slice(-4096)
+        if (fd === 1) { if (!firstOutput) { firstOutput = true; mark('first console byte'); state('st-run', 'running') } out.write(u8.slice(p, p + len)) }
+        else if (fd === 2) stderrText = (stderrText + decoder.decode(u8.slice(p, p + len))).slice(-4096)
         else return E.BADF
         total += len
       }
@@ -310,7 +347,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
       const d = fds.get(dirfd); if (!d || d.type !== 'dir') return E.BADF
       if (oflags & (1 | 8)) return E.ROFS
       path >>>= 0
-      const nm = decoder.decode(u8.subarray(path, path + pathLen)).replace(/^(\.?\/)+/, '')
+      const nm = decoder.decode(u8.slice(path, path + pathLen)).replace(/^(\.?\/)+/, '')
       const data = d.files.get(nm); if (!data) return E.NOENT
       let fd = 4; while (fds.has(fd)) fd++
       fds.set(fd, { type: 'file', data, pos: 0 })
@@ -352,17 +389,22 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
         }
         idleWake = done
         if (wait !== Infinity) timer = setTimeout(done, Math.max(0, wait))
+        if (workers.length) { // an interrupt from another CPU changes the word, and notifies
+          const w = Atomics.waitAsync(i32, irqAddr >> 2, 0, Math.max(0, Math.min(wait, 60000)))
+          if (w.async) w.value.then(() => { if (idleWake === done) done() })
+          else if (w.value === 'not-equal') queueMicrotask(() => { if (idleWake === done) done() })
+        }
       })
     }),
     // Every ~20 ms while the guest is busy: take the page's messages, and wait while the terminal is behind.
     sched_yield: new WebAssembly.Suspending(async () => {
       if (exited) return never()
       await yieldToMessages()
-      while (unshown > UNSHOWN_MAX && !exited) await new Promise(r => { onShown = r })
+      await out.drained()
       return exited ? never() : E.SUCCESS
     }),
     proc_exit: new WebAssembly.Suspending(code => {
-      finish(code, ['power off', 'halt', 'restart'][code] ?? (code === 253 ? `panic: ${stderrText}` : 'proc_exit'))
+      finishCode(code)
       return never()
     }),
   }
@@ -380,7 +422,33 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   // hot guest code compiled to wasm (jit.js); ?jit=0: off
   const jit = !useJit ? null : createJit({ memory, memory64: memImport.memory64, shared: memImport.shared, log: mark })
 
+  // ---- the other CPUs (cpu.js) ----
+  const workers = []
+  const initFlag = () => Number(ex.__wasm_init_memory_flag?.value ?? 0)
+  const fromCpu = {
+    log: m => mark(m.text),
+    stderr: m => { stderrText = (stderrText + m.text).slice(-4096) },
+    exit: m => finishCode(m.code),
+    trap: m => finish(254, `trap: ${m.text}\n${stderrText}`)
+  }
+  function startCpu (cpu, idle) {
+    if (cpu < 1 || cpu >= cpus || exited) return -38 // ENOSYS
+    const worker = new Worker(new URL('./cpu-worker.js', import.meta.url), { type: 'module', name: `unbox ${name} CPU ${cpu}` })
+    worker.onmessage = e => fromCpu[e.data.t](e.data)
+    worker.onerror = e => finish(254, `CPU ${cpu}'s worker failed: ${e.message ?? 'it did not start'}`)
+    const { port1, port2 } = new MessageChannel() // its console output, straight to the page
+    post({ t: 'cpu', port: port1 }, [port1])
+    worker.postMessage({ cpu, cpus, idle, resume: !!resumed, module, memory, memory64: memImport.memory64, initFlag: initFlag(), irqWord0: irqAddr, epoch: epoch(), jit: useJit, con, page: port2 }, [port2])
+    workers.push(worker)
+    return 0
+  }
+
   const unkernel = {
+    // several CPUs (only the SMP kernel imports these)
+    wasm_init_flag: () => BigInt(initFlag()),
+    wasm_cpu_count: () => cpus,
+    wasm_cpu_start: startCpu,
+    wasm_stack_drop: dropStack, // the task runs on another CPU now, on a fresh stack
     wasm_switch_to: new WebAssembly.Suspending((prev, next, isNew, prevDead) => {
       if (exited) return never()
       switches++
@@ -550,22 +618,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
   // the kernel steps the realtime clock and reseeds its RNG). The snapshot is deleted once resumed.
   const IRQ_SNAPSHOT = 8
   let snapshotPending = false, suspended = false
-  const openSnapshots = () => {
-    const r = indexedDB.open(snapshotDb(N), 1)
-    r.onupgradeneeded = () => r.result.createObjectStore('state')
-    return idb(r)
-  }
-  const kernelBanner = () => { const p = Number(ex.linux_banner.value); const b = u8.subarray(p, p + 256); const z = b.indexOf(0); return decoder.decode(b.subarray(0, z < 0 ? 256 : z)) }
-  async function loadSnapshot () {
-    const names = (await indexedDB.databases?.()) ?? []
-    if (!names.some(d => d.name === snapshotDb(N))) return null
-    const db = await openSnapshots()
-    const s = await idb(db.transaction('state').objectStore('state').get('snapshot'))
-    db.close()
-    return s ?? null
-  }
-  async function forgetSnapshot () { await idb(indexedDB.deleteDatabase(snapshotDb(N))) }
-
+  const kernelBanner = () => { const p = Number(ex.linux_banner.value); const b = u8.slice(p, p + 256); const z = b.indexOf(0); return decoder.decode(b.subarray(0, z < 0 ? 256 : z)) }
   async function suspend () {
     if (exited || snapshotPending) return
     mark('suspend: waiting for disk requests in flight')
@@ -580,7 +633,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
     if (!snapshotPending) return -16 // EBUSY: nobody asked
     snapshotPending = false
     if (result) {
-      const b = u8.subarray(blocker, blocker + 64), z = b.indexOf(0)
+      const b = u8.slice(blocker, blocker + 64), z = b.indexOf(0)
       mark(`suspend failed: errno ${-result}, ${decoder.decode(b.subarray(0, z < 0 ? 64 : z))} did not park; the machine runs on`)
       post({ t: 'suspend-failed' })
       return 0
@@ -597,10 +650,11 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
       else if (run < 0) run = p
     }
     flush(pages)
-    const header = { version: 1, banner: kernelBanner(), memoryBytes: size, monotonicNs: monoNs(), saved: new Date().toISOString() }
+    const header = { version: 1, cpus, banner: kernelBanner(), memoryBytes: size, monotonicNs: monoNs(), saved: new Date().toISOString() }
     if (jit?.stats.compiled) mark(jit.summary())
     suspended = true
     exited = true // the guest stops at its next wait
+    for (const w of workers) w.terminate() // the other CPUs: held in their idle loops
     const mib = n => (n / 1048576).toFixed(1)
     mark(`suspend: ${mib(bytes)} of ${mib(size)} MiB copied (${mib(free * 4096)} free, ${mib(zero * 4096)} zero), saving`)
     ;(async () => {
@@ -630,7 +684,7 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
     u8.fill(0) // instantiation wrote the kernel's data segments: the snapshot's zero and free pages must read as zero
     let bytes = 0
     for (const r of runs) { u8.set(new Uint8Array(r.data), r.page * 4096); bytes += r.data.byteLength }
-    dv.setUint32(irqAddr, 0, true) // requests raised before the snapshot are gone
+    Atomics.store(i32, irqAddr >> 2, 0) // requests raised before the snapshot are gone
     monoOffset = header.monotonicNs - monoNs()
     mark(`resume: ${(bytes / 1048576).toFixed(1)} MiB copied in; press a key in the terminal`)
     return true
@@ -638,14 +692,15 @@ async function run (port, { n: N, name, mem, disk: diskRec, cmdline, append, jit
 
   // ---- boot ----
 
-  const saved = await loadSnapshot().catch(e => { mark(`resume: could not read the snapshot (${e}): booting`); return null })
+  let resumed = false
   const instance = await WebAssembly.instantiate(module, { env: { memory }, unkernel, wasi_snapshot_preview1: wasi })
-  const ex = instance.exports
+  ex = instance.exports
   irqAddr = Number(ex.wasm_host_irqs.value)
   jit?.attach(ex)
   retFromFork = WebAssembly.promising(ex.ret_from_fork)
-  const resumed = saved && restoreSnapshot(saved)
+  resumed = !!saved && restoreSnapshot(saved)
   if (resumed) {
+    raise(IRQ_CONSOLE) // the window may have another size now
     mark(`instantiated (${mem} MiB), resuming the snapshot of ${saved.header.saved}`)
     WebAssembly.promising(ex.kw_resume)().then(() => finish(255, 'kw_resume returned'), onTrap)
     forgetSnapshot().catch(e => mark(`suspend: could not delete the used snapshot: ${e}`)) // the disk moves on from here

@@ -12,11 +12,11 @@
     "gen-cert": "node gen-cert.js",
     "start-web": "node serve.js",
     "start-relay": "node relay.js",
-    "test": "node tests/relay-test.js && node tests/gen-cert-test.js && node tests/serve-test.js && node tests/p2p-test.js && node tests/disks-test.js",
+    "test": "node tests/relay-test.js && node tests/gen-cert-test.js && node tests/serve-test.js && node tests/p2p-test.js && node tests/disks-test.js && node tests/isolate-test.js",
     "exit": "node exit.js",
     "test:exit": "node tests/exit-test.js",
     "test:suspend": "node tests/suspend-test.js && node tests/suspend-test.js --disk",
-    "test:worker": "node tests/worker-test.js"
+    "test:worker": "node tests/worker-test.js && node tests/worker-test.js --cpus 2"
   },
   "optionalDependencies": {
     "node-datachannel": "^0.33.7"

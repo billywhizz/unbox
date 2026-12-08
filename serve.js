@@ -1,7 +1,10 @@
 // Static server for this directory (the pages, kernel.wasm, initrd.cpio, sanstun.wasm).
-//   node serve.js [port, default 8095] [--max-age S, default 86400; 0: no-cache] [--cert FILE --key FILE]
+//   node serve.js [port, default 8095] [--max-age S, default 86400; 0: no-cache] [--cert FILE --key FILE] [--no-isolate]
 // With --cert/--key it serves https: ?net=p2p needs a secure context (WebCrypto), which plain http is only on
 // localhost.
+//
+// The pages are cross-origin isolated (machines with several CPUs need shared memory): COOP and COEP on every response.
+// --no-isolate leaves the two headers out, as GitHub Pages does, so that the service worker (sw.js) has to add them.
 //
 // Caching (the user, 2026-11-28: cache everything, a hard reload gets the latest): every file is `max-age` of a
 // day (--max-age S; 0 gives `no-cache`: revalidate each load, 304 while unchanged). Every response has an ETag
@@ -25,8 +28,11 @@ const args = process.argv.slice(2)
 const ageAt = args.indexOf('--max-age')
 const maxAge = ageAt >= 0 ? Number(args.splice(ageAt, 2)[1]) : 86400
 const option = name => { const at = args.indexOf(name); return at >= 0 ? args.splice(at, 2)[1] ?? '' : null }
+const noIsolate = args.indexOf('--no-isolate')
+if (noIsolate >= 0) args.splice(noIsolate, 1)
+const isolation = noIsolate >= 0 ? {} : { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' }
 const cert = option('--cert'), key = option('--key')
-if (!(maxAge >= 0) || !cert !== !key) { console.error('usage: node serve.js [port] [--max-age seconds] [--cert FILE --key FILE]'); process.exit(1) }
+if (!(maxAge >= 0) || !cert !== !key) { console.error('usage: node serve.js [port] [--max-age seconds] [--cert FILE --key FILE] [--no-isolate]'); process.exit(1) }
 const tls = !!cert
 const createServer = handler => tls ? createHttpsServer({ cert: readFileSync(cert), key: readFileSync(key) }, handler) : createHttpServer(handler)
 const port = Number(args[0] ?? 8095)
@@ -59,7 +65,7 @@ createServer(async (req, res) => {
     const tag = `${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}`
     const etag = gz ? `"${tag}-gz"` : `"${tag}"`
     const headers = { 'content-type': types[ext] ?? 'application/octet-stream',
-      'cache-control': cacheControl, etag, 'last-modified': st.mtime.toUTCString() }
+      'cache-control': cacheControl, etag, 'last-modified': st.mtime.toUTCString(), ...isolation }
     if (compressible.has(ext)) headers.vary = 'Accept-Encoding'
     if (req.headers['if-none-match']?.split(/\s*,\s*/).includes(etag)) {
       res.writeHead(304, headers).end()

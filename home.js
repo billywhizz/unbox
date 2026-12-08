@@ -5,9 +5,12 @@
 import {
   identity, createIdentity, restoreIdentity, machines, addMachine, removeMachine, peers, disallow, block, forget,
   renamePeer, setting, setSetting, addressOf, parseAddr, short, suspendedMachines, DEFAULT_RELAY, MACHINES, normalizeRelay,
-  disks, addDisk, removeDisk, renameDisk, attachDisk
+  disks, addDisk, removeDisk, renameDisk, attachDisk, setCpus
 } from './identity.js'
 import { usage, cloneDisk, exportDisk, importDisk } from './disks.js'
+import { isolate } from './isolate.js'
+
+await isolate() // may reload the page, once; here too, so that machine tabs opened from here stay reachable by name
 
 const app = document.getElementById('app')
 const errorEl = document.getElementById('error')
@@ -123,6 +126,8 @@ async function connectSection (me, list) {
     )]
 }
 
+const CPUS = [1, 2, 4, 8]
+const cpuOptions = now => [...new Set([...CPUS, now])].sort((a, b) => a - b).map(v => h('option', { value: v, selected: v === now }, `${v} CPU${v === 1 ? '' : 's'}`))
 const SIZES = ['256M', '512M', '1G', '2G', '4G']
 const mib = n => n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(n % (1 << 30) ? 1 : 0)}G` : `${Math.round(n / (1 << 20))}M`
 
@@ -134,7 +139,7 @@ async function machinesSection (me, list, allDisks) {
   const rows = await Promise.all(list.map(async m => {
     const on = live.has(m.n)
     const attached = m.disk ? byId.get(m.disk) : null
-    // a stopped machine can change its disk; a running or suspended one can't
+    // a stopped machine can change its disk and CPUs; a running or suspended one can't
     const diskCell = on || asleep.has(m.n)
       ? (attached ? attached.name : h('span.dim', {}, 'none'))
       : h('select', {
@@ -142,11 +147,14 @@ async function machinesSection (me, list, allDisks) {
       }, h('option', { value: '' }, 'no disk'),
       ...(attached ? [h('option', { value: attached.id, selected: true }, attached.name)] : []),
       ...free.map(d => h('option', { value: d.id }, `${d.name} (${mib(d.size)})`)))
+    const cpus = m.cpus ?? 1
+    const cpuCell = on || asleep.has(m.n) ? String(cpus) : h('select', { onchange: run(async e => { await setCpus(m.n, Number(e.target.value)); await render() }) }, ...cpuOptions(cpus))
     return h('tr', {},
       h('td', {}, String(m.n)),
       h('td', {}, m.name),
       h('td.ip', {}, me ? await addressOf(me.id, m.n) : '-'),
       h('td', {}, `${m.mem} MiB`),
+      h('td', {}, cpuCell),
       h('td', {}, diskCell),
       h('td', {}, on ? h('span.ok', {}, 'running') : asleep.has(m.n) ? h('span.warn', {}, 'suspended') : h('span.dim', {}, 'stopped')),
       h('td', {},
@@ -173,20 +181,21 @@ async function machinesSection (me, list, allDisks) {
   }))
   const name = h('input', { placeholder: 'name', size: 14 })
   const mem = h('select', {}, [32, 64, 128, 256, 512, 1024].map(v => h('option', { value: v, selected: v === 64 }, `${v} MiB`)))
+  const cpus = h('select', { title: globalThis.crossOriginIsolated ? '' : 'this browser allows one CPU here (the page is not cross-origin isolated)' }, ...cpuOptions(1))
   const disk = h('select', {}, h('option', { value: '' }, 'no disk'),
     ...SIZES.map(v => h('option', { value: v }, `new ${v} disk`)),
     ...free.map(d => h('option', { value: d.id }, `${d.name} (${mib(d.size)})`)))
   const add = h('button', {
     onclick: run(async () => {
-      await addMachine({ name: name.value.trim(), mem: Number(mem.value), disk: disk.value || null })
+      await addMachine({ name: name.value.trim(), mem: Number(mem.value), cpus: Number(cpus.value), disk: disk.value || null })
       await render()
     })
   }, 'new machine')
   return [h('h2', {}, 'machines'),
     list.length
-      ? h('table', {}, h('tr', {}, ['#', 'name', 'address', 'memory', 'disk', '', ''].map(t => h('th', {}, t))), rows)
+      ? h('table', {}, h('tr', {}, ['#', 'name', 'address', 'memory', 'CPUs', 'disk', '', ''].map(t => h('th', {}, t))), rows)
       : h('p.dim', {}, 'no machines yet'),
-    h('p', {}, name, mem, disk, add, h('span.dim', {}, ' a disk lives in this browser (IndexedDB) and survives restarts'))]
+    h('p', {}, name, mem, cpus, disk, add, h('span.dim', {}, ' a disk lives in this browser (IndexedDB) and survives restarts'))]
 }
 
 async function disksSection (list, allDisks) {

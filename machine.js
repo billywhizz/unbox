@@ -9,6 +9,8 @@
 // resize (cols, rows) }) } before loading this module; drawn() is called once the bytes are on the screen); the window
 // size becomes the kernel's console size (the foreground process gets SIGWINCH).
 import { identity, machine as machineRecord, disk as diskRecord, relayUrl, setting, parseAddr, MACHINES, short } from './identity.js'
+import { consoleReader, shown } from './console.js'
+import { isolate } from './isolate.js'
 
 const ext = globalThis.unkernelConsole
 // ---- the status bar (one line) and the log overlay ----
@@ -58,6 +60,7 @@ function askUser ({ addr, ip }) {
   })
 }
 
+await isolate() // may reload the page, once
 if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
   fail('this browser has no JSPI (WebAssembly.Suspending / promising): use a recent Chrome')
 
@@ -80,13 +83,19 @@ if (!mine) fail(`${machine.name} is already running in another tab`)
 // ---- the kernel, in its worker (kernel.js) ----
 const diskRec = machine.disk ? await diskRecord(machine.disk) : null
 if (machine.disk && !diskRec) mark(`disk: the attached disk (${machine.disk}) is gone: booting without one`)
+// Several CPUs share the guest's memory, which browsers allow only a cross-origin isolated page to do (isolate.js).
+let cpus = machine.cpus ?? 1
+if (cpus > 1 && !globalThis.crossOriginIsolated) { mark(`this page isn't cross-origin isolated (no service worker?): 1 CPU instead of ${cpus}`); cpus = 1 }
 const kernel = new Worker(new URL('./kernel-worker.js', import.meta.url), { type: 'module', name: `unbox ${machine.name}` })
 const suspendButton = $('suspend')
 let diskBusy = false // for the activity light
+let con = null // several CPUs: the console's shared state (console.js)
 const fromKernel = {
   log: m => mark(m.text, m.at - performance.timeOrigin),
   state: m => setState(m.cls, m.what),
-  out: m => { const n = m.bytes.length; ext.write(m.bytes, () => kernel.postMessage({ t: 'shown', n })) },
+  out: consoleReader(bytes => { const n = bytes.length; ext.write(bytes, () => con ? shown(con, n) : kernel.postMessage({ t: 'shown', n })) }),
+  con: m => { con = m.con },
+  cpu: m => { m.port.onmessage = e => fromKernel.out(e.data) }, // another CPU's console output
   frame: m => net?.send(m.f),
   disk: () => { diskBusy = true },
   started: () => { suspendButton.hidden = false },
@@ -107,7 +116,7 @@ const fromKernel = {
 }
 kernel.onmessage = e => fromKernel[e.data.t](e.data)
 kernel.onerror = e => { mark(`ERROR: kernel worker: ${e.message ?? 'failed to start'}`); setState('st-exit', 'failed') }
-kernel.postMessage({ t: 'boot', n: N, name: machine.name, mem: machine.mem, disk: diskRec,
+kernel.postMessage({ t: 'boot', n: N, name: machine.name, mem: machine.mem, cpus, disk: diskRec,
   cmdline: params.get('cmdline'), append: params.get('append'), jit: params.get('jit') !== '0' }) // ?jit=0: interpret everything
 suspendButton.onclick = () => { suspendButton.disabled = true; kernel.postMessage({ t: 'suspend' }) }
 ext.attach({ input: s => kernel.postMessage({ t: 'input', s }), resize: (cols, rows) => kernel.postMessage({ t: 'size', cols, rows }) })

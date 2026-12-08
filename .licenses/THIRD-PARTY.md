@@ -6,7 +6,7 @@ unbox's own code (the `.js`, `.html` and `.css` files in the repository root, ex
 The repository also ships three binaries and the xterm.js terminal. They are separate works, distributed next to
 unbox's code under their own licences, listed here with the notices those licences ask to travel with them.
 
-## `kernel.wasm`: Linux + unkernel (GPL-2.0)
+## `kernel.wasm`, `kernel-smp.wasm`: Linux + unkernel (GPL-2.0)
 
 The Linux kernel compiled to WebAssembly by [unkernel](https://github.com/pithings/unkernel), with its aarch64 CPU
 emulator (kwemu) for user space.
@@ -20,6 +20,9 @@ emulator (kwemu) for user space.
   (passed as `KW_EXTRA_FRAGS`). The built module was then stripped of unkernel's bundled initramfs and of exports this
   host doesn't use, and run through binaryen's `wasm-opt --remove-unused-module-elements`; no code was changed by hand.
   Banner: `Linux version 7.3.8+ ... #8fe105c52161`.
+- `kernel-smp.wasm` is the same source built for several CPUs (`kernel/build.sh smp`), with
+  [kernel-kw_joos_smp.config](kernel-kw_joos_smp.config) in place of unkernel's `kw_smp.config`. Banner:
+  `Linux version 7.3.8+ ... #74a49d95afde SMP`.
 
 ## `initrd.cpio`: the initramfs
 
@@ -55,4 +58,4 @@ a ruler width of 0 means no scrollbar.
 
 `kernel.js` implements the host side of unkernel's kernel interface (WASI preview 1 and the `unkernel` imports); it
 was written for unbox (ported from a host for the lo runtime), not copied. `jit.js` is a port of `js/core/jit.ts` from
-unkernel's JavaScript SDK, MIT, Copyright (C) 2026 Pooya Parsa ([unkernel-MIT.txt](unkernel-MIT.txt)).
+unkernel's JavaScript SDK, and `cpu.js` follows its `js/core/cpu.ts`: MIT, Copyright (C) 2026 Pooya Parsa ([unkernel-MIT.txt](unkernel-MIT.txt)).

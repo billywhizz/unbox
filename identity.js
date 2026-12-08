@@ -12,7 +12,7 @@
 // 10.0.0.0/8, a /28 per identity (20 bits of SHA-256(raw public key), never 0, never the last /28), machine n at
 // offset n. 10.0.0.1 (prefix 0) is the made-up gateway every guest routes through.
 //
-// Stores: "identity" (key "self"), "machines" ({ n, name, mem, disk: a disk id or null, created }), "disks" ({ id, name,
+// Stores: "identity" (key "self"), "machines" ({ n, name, mem, cpus, disk: a disk id or null, created }), "disks" ({ id, name,
 // size (bytes), db (its database: chunks + meta, disks.js), created }), "peers" ({ id, name, machines: [n] they may
 // connect to, blocked, since }), "settings" (key -> value: "relay", "exit", "relayExit").
 
@@ -156,9 +156,9 @@ const migrate = () => migrated ??= (async () => {
 })()
 export const machines = async () => { await migrate(); return (await all('machines')).sort((a, b) => a.n - b.n) }
 export async function machine (n) { await migrate(); return (await req((await store('machines')).get(n))) ?? null }
-// Adds a machine at the lowest free number: { name, mem (MiB), disk: null, a size ("512M": a new disk) or a free
+// Adds a machine at the lowest free number: { name, mem (MiB), cpus, disk: null, a size ("512M": a new disk) or a free
 // disk's id }.
-export async function addMachine ({ name, mem = 64, disk = null }) {
+export async function addMachine ({ name, mem = 64, cpus = 1, disk = null }) {
   const used = new Set((await machines()).map(m => m.n))
   let n = 0
   while (used.has(n)) n++
@@ -167,7 +167,7 @@ export async function addMachine ({ name, mem = 64, disk = null }) {
   let diskId = null
   if (disk && /^\d+[KMG]?$/i.test(disk)) diskId = (await addDisk({ name: `${name} disk`, size: disk })).id
   else if (disk) { await freeDisk(disk); diskId = disk }
-  const m = { n, name, mem, disk: diskId, created: new Date().toISOString() }
+  const m = { n, name, mem, cpus, disk: diskId, created: new Date().toISOString() }
   await req((await store('machines', 'readwrite')).add(m))
   return m
 }
@@ -175,6 +175,14 @@ export async function addMachine ({ name, mem = 64, disk = null }) {
 export async function removeMachine (n) {
   await req((await store('machines', 'readwrite')).delete(n))
   await req(indexedDB.deleteDatabase(snapshotDb(n)))
+}
+// The number of CPUs of a stopped machine (machines made before this setting have none: 1).
+export async function setCpus (n, cpus) {
+  const m = await machine(n)
+  if (!m) throw new Error(`no machine ${n}`)
+  if ((await suspendedMachines()).has(n)) throw new Error(`${m.name} is suspended: resume it and stop it before changing its CPUs`)
+  m.cpus = cpus
+  await req((await store('machines', 'readwrite')).put(m))
 }
 // Attaches a disk (an id, or null for none) to a stopped machine. A suspended machine keeps its disk: its snapshot
 // is of that disk.

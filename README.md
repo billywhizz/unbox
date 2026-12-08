@@ -79,7 +79,7 @@ node exit.js --relay wss://relay.example.com:4000 --allow <identity>   # prints 
 Stopping it removes what it set up: a TUN device, a 10.0.0.0/8 route, an nftables table `ip unbox_<tun>` with a masquerade
 rule.
 
-Tests (`tests/`, plain node; `npm test` runs the first four):
+Tests (`tests/`, plain node; `npm test` runs those that need nothing special):
 
 - `relay-test.js`: the relay protocol (challenge, delivery, offline, limits, every refusal).
 - `gen-cert-test.js`: the certificate's fields and file handling; relay.js and serve.js over TLS with it.
@@ -91,7 +91,9 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 - `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js and kernel.js under Node (JSPI) with stand-ins for the
   page: boot, leave state, suspend, resume in a second page, check the state (and with `--disk`, the disk).
 - `worker-test.js` (`npm run test:worker`, Node 26): kernel.js in a thread of its own: the page's thread stays free while
-  the guest is busy, network frames both ways, a flood of output waits for the terminal, ^C.
+  the guest is busy, network frames both ways, a flood of output waits for the terminal, ^C; with `--cpus N` on several
+  CPUs, with suspend and resume.
+- `isolate-test.js`: which responses the service worker changes, and when a page reloads for it.
 - `exit-test.js` (`npm run test:exit`): a guest pings 8.8.8.8 through a real exit, the relay's (`--exit`) and a standalone
   one; needs root, Node 26.1+,
   node-datachannel, `ip` and `nft`, and skips without them.
@@ -103,12 +105,15 @@ Tests (`tests/`, plain node; `npm test` runs the first four):
 | `index.html`, `home.js` | landing page: identity, machines, allowed peers, relay |
 | `machine.html`, `machine.js` | one machine, the page's side: terminal, status bar, identity, knocks, network |
 | `kernel.js`, `kernel-worker.js` | the kernel's host, in a Web Worker: WASI, JSPI task switching, disk, suspend and resume |
+| `cpu.js`, `cpu-worker.js` | an extra CPU of a machine with several, each in a Web Worker of its own |
+| `console.js` | console output from the CPUs' workers to the terminal: order, and waiting while it is behind |
+| `isolate.js`, `sw.js` | cross-origin isolation, which shared memory (several CPUs) needs: a service worker adds the headers |
 | `jit.js` | hot guest code compiled to wasm (`?jit=0` on a machine's link turns it off) |
 | `net-p2p.js` | the network: relay, knocks, WebRTC, WireGuard, ARP and routing for the guest |
 | `identity.js` | identity, backup, addresses, machines, disks (records), allow-list, settings (IndexedDB) |
 | `disks.js` | what's on a disk: usage, clone, export as a raw image, import |
 | `sanstun.js`, `sanstun.wasm` | WireGuard (sanstun) in wasm |
-| `kernel.wasm`, `initrd.cpio` | the kernel and the initramfs (joos init + busybox): see [GUEST.md](GUEST.md), also for a full Alpine |
+| `kernel.wasm`, `kernel-smp.wasm`, `initrd.cpio` | the kernel (one CPU; several) and the initramfs (joos init + busybox): see [GUEST.md](GUEST.md), also for a full Alpine |
 | `GUEST.md` | what a machine boots, and step by step to a full Alpine that is there after every restart |
 | `cpio.js` | reads and writes cpio (newc) archives (node or lo) |
 | `relay.js` | the relay |
