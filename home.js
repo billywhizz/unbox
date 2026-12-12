@@ -284,15 +284,19 @@ async function relaySection (me) {
 async function exitSection (me) {
   const saved = await setting('exit')
   const relayExit = (await setting('relayExit')) !== false
+  const exitMesh = (await setting('exitMesh')) === true
   const input = h('input', {
     value: saved ?? '', placeholder: 'e.g. Qm3x…(43 characters)…k9Zs.0, or empty for the relay\'s exit', size: 52,
     title: 'Only for a standalone exit (node exit.js), which prints its address when it starts: <identity>.0. ' +
       'Not a URL: for the relay\'s own exit leave this empty and tick the box above.'
   })
   const box = h('input', { type: 'checkbox', checked: relayExit, onchange: run(async e => { await setSetting('relayExit', e.target.checked); await render() }) })
+  const meshBox = h('input', { type: 'checkbox', checked: exitMesh, onchange: run(async e => { await setSetting('exitMesh', e.target.checked); await render() }) })
   return [h('h2', {}, 'exit'),
     h('p', {}, h('label', {}, box, ' use the relay\'s exit when it has one'),
       h('span.dim', {}, ' (relay.js --exit: its operator sees that traffic; only for a relay you trust)')),
+    h('p', {}, h('label', {}, meshBox, ' reach other machines through the exit when there\'s no direct link'),
+      h('span.dim', {}, ' (off: only direct links, so a broken one shows; on: the exit relays it, and sees it. A machine link can say ?exitmesh=1 or 0)')),
     h('p', {}, input,
       h('button', {
         onclick: run(async () => {

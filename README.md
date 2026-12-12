@@ -98,13 +98,19 @@ node exit.js --relay wss://relay.example.com:4000 --allow <identity>   # prints 
 Stopping it removes what it set up: a TUN device, a 10.0.0.0/8 route, an nftables table `ip unbox_<tun>` with a masquerade
 rule.
 
+Other machines (10.0.0.0/8) are reached only over a direct link by default, never through the exit, so a broken link
+shows instead of quietly going the long way. With "reach other machines through the exit when there's no direct link"
+on (landing page) or `?exitmesh=1` on a machine link, they go to the exit too: its kernel routes them back out of
+the TUN to that machine (masqueraded, so they arrive from the exit's address) if the exit has a link to it. That also
+reaches a 10.x network on the exit's side, if a route more specific than the TUN's /8 leads to it.
+
 Tests (`tests/`, plain node; `npm test` runs those that need nothing special):
 
 - `relay-test.js`: the relay protocol (challenge, delivery, offline, limits, every refusal).
 - `gen-cert-test.js`: the certificate's fields and file handling; relay.js and serve.js over TLS with it.
 - `serve-test.js`: what serve.js serves and refuses (keys, dot-paths), gzip, ETags, cache headers.
 - `p2p-test.js`: identities and backups, knocks, WireGuard and routing between pages (worker threads, IndexedDB and
-  WebRTC faked), a relay that starts late.
+  WebRTC faked), a relay that starts late, peers reconnecting after either side is suspended and resumed.
 - `disks-test.js`: disks as their own objects: old machines converted, attach/detach rules, clone, export as a raw
   image (gzip), import.
 - `suspend-test.js` (`npm run test:suspend`, Node 26): the real machine.js and kernel.js under Node (JSPI) with stand-ins for the

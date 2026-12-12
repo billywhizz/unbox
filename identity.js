@@ -12,9 +12,10 @@
 // 10.0.0.0/8, a /28 per identity (20 bits of SHA-256(raw public key), never 0, never the last /28), machine n at
 // offset n. 10.0.0.1 (prefix 0) is the made-up gateway every guest routes through.
 //
-// Stores: "identity" (key "self"), "machines" ({ n, name, mem, cpus, disk: a disk id or null, created }), "disks" ({ id, name,
+// Stores: "identity" (key "self"), "machines" ({ n, name, mem, cpus, disk: a disk id or null, created, knocked: the
+// addresses a suspended machine had knocked on, knocked again when it resumes }), "disks" ({ id, name,
 // size (bytes), db (its database: chunks + meta, disks.js), created }), "peers" ({ id, name, machines: [n] they may
-// connect to, blocked, since }), "settings" (key -> value: "relay", "exit", "relayExit").
+// connect to, blocked, since }), "settings" (key -> value: "relay", "exit", "relayExit", "exitMesh").
 
 export const GATEWAY = '10.0.0.1'
 export const MACHINES = 16
@@ -182,6 +183,13 @@ export async function setCpus (n, cpus) {
   if (!m) throw new Error(`no machine ${n}`)
   if ((await suspendedMachines()).has(n)) throw new Error(`${m.name} is suspended: resume it and stop it before changing its CPUs`)
   m.cpus = cpus
+  await req((await store('machines', 'readwrite')).put(m))
+}
+// The addresses a machine knocked on when it was suspended (machine.js knocks on them again when it starts; null clears).
+export async function setKnocked (n, list) {
+  const m = await machine(n)
+  if (!m) return
+  if (list?.length) m.knocked = list; else delete m.knocked
   await req((await store('machines', 'readwrite')).put(m))
 }
 // Attaches a disk (an id, or null for none) to a stopped machine. A suspended machine keeps its disk: its snapshot

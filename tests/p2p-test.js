@@ -8,7 +8,10 @@
 // a BroadcastChannel between the two workers; no ICE).
 // Checks: B knocks on A and A allows it; a WireGuard session; an IPv4 packet from B's guest arrives at A's guest
 // (and back) from the right source; C knocks on A and A ignores it, so no session and no route from C; D starts
-// with its relay down, comes up anyway, and connects once the relay starts.
+// with its relay down, comes up anyway, and connects once the relay starts. Suspend/resume (a page closes its network
+// and connects again, as machine.js does): B, which knocked, knocks on A again from the saved list; then A, which only
+// accepted, is suspended, and B notices the closed channel and knocks again. exitMesh: E stands in for an exit; F
+// (exitMesh off) sends a machine address it has no link to nowhere, but other addresses to E; G (exitMesh on) sends it to E.
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -63,16 +66,21 @@ function fakeIndexedDB () {
 }
 
 // An RTCPeerConnection whose one data channel is a BroadcastChannel named after the offer. No ICE: connected
-// once the offerer has the answer.
+// once the offerer has the answer. Closing one end closes the other (as SCTP does).
 class FakeChannel {
   constructor (name, label) { this.label = label; this.bufferedAmount = 0; this.readyState = 'connecting'; this.bc = null; this.name = name }
   attach () {
     this.bc = new BroadcastChannel(this.name)
-    this.bc.onmessage = e => { if (e.data === 'open') this.opened(); else this.onmessage?.({ data: e.data }) }
+    this.bc.onmessage = e => {
+      if (e.data === 'open') this.opened()
+      else if (e.data === 'close') this.closed()
+      else this.onmessage?.({ data: e.data })
+    }
   }
   opened () { if (this.readyState === 'open') return; this.readyState = 'open'; this.onopen?.() }
   send (d) { this.bc.postMessage(new Uint8Array(d).buffer) }
-  close () { this.bc?.close(); this.readyState = 'closed'; this.onclose?.() }
+  close () { if (this.readyState !== 'closed') this.bc?.postMessage('close'); this.closed() }
+  closed () { if (this.readyState === 'closed') return; this.bc?.close(); this.readyState = 'closed'; this.onclose?.() }
 }
 class FakePeerConnection {
   constructor () { this.connectionState = 'new'; this.remoteDescription = null; this.localDescription = null; this.channel = null; this.id = Math.random().toString(36).slice(2) }
@@ -121,11 +129,11 @@ if (isMainThread) {
     if (!cond) { console.error(`FAIL: ${what}\n--- relay log ---\n${relayLog}`); stop(1) }
     console.log(`ok ${++passed} - ${what}`)
   }
-  setTimeout(() => { console.error(`FAIL: timed out\n--- relay log ---\n${relayLog}`); stop(1) }, 30000).unref()
+  setTimeout(() => { console.error(`FAIL: timed out\n--- relay log ---\n${relayLog}`); stop(1) }, 60000).unref()
 
   // a page: messages from it are queued; next(type) waits for the next of that type
-  function page (name, answer, relayUrl = `ws://127.0.0.1:${port}/`) {
-    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { name, answer, relay: relayUrl } })
+  function page (name, answer, relayUrl = `ws://127.0.0.1:${port}/`, opts = {}) {
+    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { name, answer, relay: relayUrl, opts } })
     workers.push(w)
     const queue = [], waiters = []
     w.on('message', m => {
@@ -171,6 +179,45 @@ if (isMainThread) {
   const statsC = await C.next('stats')
   check(statsC.stats.noroute === 1 && statsC.peers === 0, 'ignored: C has no peer and no route to A')
 
+  // B (which knocked) suspends and resumes: it knocks on A again from the saved list, A lets it in without asking
+  B.post({ type: 'suspend' })
+  const sb = await B.next('suspended')
+  check(sb.knocked.length === 1 && sb.knocked[0] === a.addr, 'suspending B: its knocked list is A')
+  B.post({ type: 'resume', knocked: sb.knocked })
+  await B.next('established'); await A.next('established')
+  B.post({ type: 'ping', to: a.ip })
+  const atA2 = await A.next('frame')
+  check(atA2.src === b.ip && atA2.payload === 'hello from B', 'B resumed: it knocked on A again, and its packet reaches A')
+  // A (which only accepted) suspends and resumes: B sees the channel close and knocks again until A is back
+  A.post({ type: 'suspend' })
+  const sa = await A.next('suspended')
+  check(sa.knocked.length === 0, 'suspending A: it knocked on nobody')
+  await B.next('lost')
+  check(true, 'B drops A as soon as A\'s channel closes')
+  A.post({ type: 'resume', knocked: sa.knocked })
+  await A.next('established'); await B.next('established')
+  A.post({ type: 'ping', to: b.ip })
+  const atB2 = await B.next('frame')
+  check(atB2.src === a.ip && atB2.payload === 'hello from A', 'A resumed: B knocked again, and A\'s packet reaches B')
+
+  // exitMesh: E is F's and G's exit (an ordinary page that allows them; it gets their packets as frames)
+  const E = page('E', 'allow')
+  const e = await E.next('up')
+  const F = page('F', null, undefined, { exit: e.addr })
+  const f = await F.next('up')
+  await F.next('established'); await E.next('established')
+  F.post({ type: 'ping', to: a.ip })
+  const statsF = await F.next('stats')
+  F.post({ type: 'ping', to: '192.0.2.7' })
+  const atE = await E.next('frame')
+  check(statsF.stats.noroute === 1 && atE.src === f.ip && atE.dst === '192.0.2.7', 'exitMesh off: another machine\'s address (no link) goes nowhere, an internet address goes to the exit')
+  const G = page('G', null, undefined, { exit: e.addr, exitMesh: true })
+  const g = await G.next('up')
+  await G.next('established'); await E.next('established')
+  G.post({ type: 'ping', to: a.ip })
+  const atE2 = await E.next('frame')
+  check(atE2.src === g.ip && atE2.dst === a.ip, 'exitMesh on: another machine\'s address (no link) goes to the exit')
+
   // D's relay isn't running when it starts: the machine must come up at once, and connect once the relay does
   const port2 = await new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
   const D = page('D', null, `ws://127.0.0.1:${port2}/`)
@@ -184,7 +231,7 @@ if (isMainThread) {
   stop(0)
 } else {
   // ---- a page ----
-  const { name, relay } = workerData
+  const { name, relay, opts } = workerData
   let answer = workerData.answer
   const post = m => parentPort.postMessage(m)
   globalThis.isSecureContext = true
@@ -209,16 +256,18 @@ if (isMainThread) {
   const me = await identity()
   const frames = []
   const t0 = Date.now()
-  const net = await connect({
-    relay, module, me, n: 0,
+  const start = () => connect({
+    relay, module, me, n: 0, ...opts,
     onFrame: f => frames.push(f),
     log: msg => {
       post({ type: 'log', msg })
       if (msg.includes('established')) post({ type: 'established' })
+      if (msg.includes('gone (channel closed)')) post({ type: 'lost' })
       if (msg.endsWith(': connected') && msg.startsWith('relay ')) post({ type: 'relay-up' })
     },
     ask: async info => { post({ type: 'asked', addr: info.addr, ip: info.ip }); return answer ?? 'ignore' }
   })
+  let net = await start()
   const connectMs = Date.now() - t0
   const mac = [0x02, 0x00, ...net.ip.split('.').map(Number)]
   const ipBytes = s => s.split('.').map(Number)
@@ -241,6 +290,8 @@ if (isMainThread) {
   parentPort.on('message', m => {
     if (m.type === 'knock') net.knock(m.to)
     else if (m.type === 'answer') answer = m.answer
+    else if (m.type === 'suspend') { const knocked = net.knocked(); net.close(); post({ type: 'suspended', knocked }) } // as machine.js
+    else if (m.type === 'resume') start().then(n => { net = n; for (const a of m.knocked) net.knock(a) })
     else if (m.type === 'ping') {
       const body = new TextEncoder().encode(`hello from ${name}`)
       const total = 20 + body.length

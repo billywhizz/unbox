@@ -8,7 +8,7 @@
 // The console is xterm.js (machine.html sets globalThis.unkernelConsole = { write (bytes, drawn), attach ({ input (string),
 // resize (cols, rows) }) } before loading this module; drawn() is called once the bytes are on the screen); the window
 // size becomes the kernel's console size (the foreground process gets SIGWINCH).
-import { identity, machine as machineRecord, disk as diskRecord, relayUrl, shareLink, setting, parseAddr, MACHINES, short } from './identity.js'
+import { identity, machine as machineRecord, disk as diskRecord, relayUrl, shareLink, setting, setKnocked, parseAddr, MACHINES, short } from './identity.js'
 import { consoleReader, shown } from './console.js'
 import { isolate } from './isolate.js'
 
@@ -101,9 +101,13 @@ const fromKernel = {
   started: () => { suspendButton.hidden = false },
   'suspend-failed': () => { suspendButton.disabled = false },
   done: () => { kernel.terminate(); suspendButton.hidden = true }, // powered off: the guest's memory goes
-  suspended: m => {
+  suspended: async m => {
     kernel.terminate()
+    // the peers this machine knocked on: knocked on again when it resumes (the other side only answers knocks). Saved
+    // before the lock goes, so a tab that resumes it reads them.
+    const knocked = net?.knocked() ?? []
     net?.close()
+    await setKnocked(N, knocked).catch(e => mark(`ERROR: saving the knocked peers: ${e}`))
     releaseLock()
     setState('st-sleep', 'suspended')
     mark(`suspended (${m.saved}): resume brings it back (so does reloading this tab or opening it from the landing page).`)
@@ -133,15 +137,23 @@ const RELAY = await relayUrl(params)
 const netReady = (async () => {
   const [{ connect }, module] = await Promise.all([import('./net-p2p.js'), WebAssembly.compileStreaming(fetch('sanstun.wasm'))])
   // an exit (exit.js) for everything that isn't another machine: ?exit=<address>, else the landing page's address,
-  // else the one the relay announces (relay.js --exit) unless the landing page turned that off
+  // else the one the relay announces (relay.js --exit) unless the landing page turned that off. Other machines go through
+  // the exit when there's no direct link only if ?exitmesh=1 or the landing page says so (default: no)
   const exit = params.get('exit') || await setting('exit')
   if (exit && !parseAddr(exit)) mark(`exit: not a machine address: ${exit}`)
   const c = await connect({ relay: RELAY, module, me, n: N, onFrame: f => kernel.postMessage({ t: 'frame', f }, [f.buffer]), log: mark, ask: askUser,
     iceServers: params.getAll('stun').map(urls => ({ urls })), exit: parseAddr(exit) ? exit : null,
-    relayExit: (await setting('relayExit')) !== false })
+    relayExit: (await setting('relayExit')) !== false,
+    exitMesh: params.has('exitmesh') ? params.get('exitmesh') !== '0' : (await setting('exitMesh')) === true })
   net = c
   mark(`this machine: ${c.addr}\nothers connect with: ${shareLink(c.addr, RELAY)}`)
   for (const a of params.getAll('peer')) c.knock(a)
+  // knocked on before a suspend (if the snapshot is discarded and the machine boots instead, still the peers it wanted)
+  if (machine.knocked?.length) {
+    mark(`knocking again on the ${machine.knocked.length} peer${machine.knocked.length === 1 ? '' : 's'} this machine knocked on before it was suspended`)
+    for (const a of machine.knocked) c.knock(a)
+    setKnocked(N, null).catch(e => mark(`ERROR: clearing the knocked peers: ${e}`))
+  }
   // Knocks from elsewhere: the landing page ("connect" with this machine running) over a BroadcastChannel, and the
   // "connect to" field (a shared link or a bare <id>.<n>).
   const bc = new BroadcastChannel('unbox')

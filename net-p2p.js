@@ -15,11 +15,15 @@
 // machine, or the user accepts (A then gets this machine);
 // knocking on B puts B on A's allow-list for A's machine. Packets from a peer must come from its derived address.
 //
-//   const net = await connect({ relay, module, me, n, onFrame, log, ask, iceServers, exit, policy })
-//   net.ip, net.gw, net.addr, net.send(frame), net.knock(addr), net.stats, net.peers, net.close()
+//   const net = await connect({ relay, module, me, n, onFrame, log, ask, iceServers, exit, relayExit, exitMesh, policy })
+//   net.ip, net.gw, net.addr, net.send(frame), net.knock(addr), net.knocked(), net.stats, net.peers, net.close()
+//   knocked(): the addresses this page knocked on (not the exit), for knocking on them again after a resume
 //   ask({ addr, id, n, ip }) -> Promise<'allow' | 'block' | 'ignore'>   (the page's prompt)
-//   exit: an exit's address (exit.js): knocked on at start; every destination that isn't a connected peer goes to it,
-//         and what it sends back may come from any address.
+//   exit: an exit's address (exit.js): knocked on at start; every destination that isn't a connected peer goes to it
+//         (except other machines, see exitMesh), and what it sends back may come from any address.
+//   exitMesh: also send other machines' addresses (10.0.0.0/8) to the exit when there's no direct link to them (its
+//         kernel routes them back out to that machine, if the exit has a link to it). Off: only a direct link reaches
+//         another machine, so a broken one shows instead of quietly going through the exit.
 //   iceServers: STUN servers; none: the relay's own, if it has one (it tells a page its public address).
 //   relayExit: use the exit the relay announces (relay.js --exit), if no exit was given.
 //   policy: { allows(id, n), allow(id, n), block(id), isBlocked(id) }, the allow-list (default: identity.js's, in
@@ -36,7 +40,7 @@ const hex = b => Array.from(b, v => v.toString(16).padStart(2, '0')).join('')
 const unhex = s => Uint8Array.from(s.match(/../g), h => parseInt(h, 16))
 const ipnum = s => s.split('.').reduce((a, v) => (a << 8) | Number(v), 0) >>> 0
 
-export async function connect ({ relay, module, me, n, onFrame, log = () => {}, ask, iceServers = [], exit = null, relayExit = false, policy = browserPolicy }) {
+export async function connect ({ relay, module, me, n, onFrame, log = () => {}, ask, iceServers = [], exit = null, relayExit = false, exitMesh = false, policy = browserPolicy }) {
   const s = sanstun(module, log)
   const { x, b, u8, now, u32, out } = s
   const myWg = hex(s.pub)
@@ -49,6 +53,7 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   const byIp = new Map()     // u32 address -> peer
   const wanted = new Set()   // addresses we knock on (and again after a failure)
   const asking = new Set()   // addresses whose knock is being looked at (a prompt may be open)
+  const unrouted = new Set() // machine addresses already logged as not sent to the exit (exitMesh off), to log each once
   let ws = null, ready = false, closed = false, hinted = false
   let ice = iceServers // given ones, else the relay's own STUN server (its welcome says if it has one)
   // The guest's MAC is ours to give (machine.js wasm_driver_net_init: 02:00 + its IPv4 address), so packets for it can
@@ -226,7 +231,14 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
     p.dc = dc
     dc.binaryType = 'arraybuffer'
     dc.onopen = () => { p.open = true; if (p.offerer) initiate(p) }
-    dc.onclose = () => { p.open = false; p.established = false }
+    // The other side closed its connection (its tab suspended, reloaded or closed): gone now, not when ICE gives up on
+    // it ('failed', ~30 s later), so a peer we knocked on is knocked on again after RETRY.
+    dc.onclose = () => {
+      p.open = false; p.established = false
+      if (peers.get(p.addr) !== p) return
+      removePeer(p, 'channel closed')
+      if (wanted.has(p.addr)) retry(p.addr)
+    }
     dc.onmessage = e => onDatagram(p, new Uint8Array(e.data))
   }
   function removePeer (p, why) {
@@ -319,14 +331,24 @@ export async function connect ({ relay, module, me, n, onFrame, log = () => {}, 
   return {
     ip, gw: GATEWAY, addr, stats, peers,
     knock,
+    knocked: () => [...wanted].filter(a => a !== exit),
     send (frame) {
       if (frame.length < 14) return
       const type = (frame[12] << 8) | frame[13]
       if (type === 0x0800 && frame.length >= 34) {
         const len = Math.min((frame[16] << 8) | frame[17], frame.length - 14)
-        let p = byIp.get(((frame[30] << 24) | (frame[31] << 16) | (frame[32] << 8) | frame[33]) >>> 0)
-        if (!p?.open && exit) p = peers.get(exit) // not a connected peer: the exit, if there is one
-        if (!p?.open) { stats.noroute++; return }
+        const dst = ((frame[30] << 24) | (frame[31] << 16) | (frame[32] << 8) | frame[33]) >>> 0
+        let p = byIp.get(dst)
+        // not a connected peer: the exit, if there is one (another machine's address only with exitMesh)
+        if (!p?.open && exit && (exitMesh || (dst >>> 24) !== 10)) p = peers.get(exit)
+        if (!p?.open) {
+          stats.noroute++
+          if (exit && !exitMesh && (dst >>> 24) === 10 && !unrouted.has(dst) && unrouted.size < 64) {
+            unrouted.add(dst)
+            log(`no direct link to ${[dst >>> 24, (dst >> 16) & 255, (dst >> 8) & 255, dst & 255].join('.')}: not sent through the exit (exitMesh off)`)
+          }
+          return
+        }
         encrypt(p, frame.subarray(14, 14 + len))
       } else if (type === 0x0806 && frame.length >= 42 && frame[20] === 0 && frame[21] === 1) { // ARP request
         const tpa = frame.subarray(38, 42)
